@@ -6570,7 +6570,10 @@ function Dashboard() {
 
     if ((appMode === 'missing_items')) {
       const rawSearch = debouncedSearchTerm?.trim() || '';
-      const isExactContainsSearch = rawSearch.includes('*');
+      const isDoubleAsteriskSearch = rawSearch.includes('**');
+      const isSingleAsteriskSearch = !isDoubleAsteriskSearch && rawSearch.includes('*');
+      const isExactContainsSearch = isDoubleAsteriskSearch || isSingleAsteriskSearch;
+      
       const cleanSearchTerm = isExactContainsSearch ? rawSearch.replace(/\*/g, '').trim() : rawSearch;
 
       const lowerSearch = cleanSearchTerm.toLowerCase();
@@ -6580,16 +6583,16 @@ function Dashboard() {
         if (!normSearch) return false;
         const normCod = r._normCod || normalizeString(r.cod);
         const normCatFab = r._normCatFab || normalizeString(r.num_cat_fab || '');
-        if (normCod === normSearch || normCatFab === normSearch) return true;
+        if (normCod.includes(normSearch) || normCatFab.includes(normSearch)) return true;
 
         const rawCod = String(r.cod || '').toLowerCase().trim();
         const rawCatFab = String(r.num_cat_fab || '').toLowerCase().trim();
-        if (rawCod === lowerSearch || rawCatFab === lowerSearch) return true;
+        if (rawCod.includes(lowerSearch) || rawCatFab.includes(lowerSearch)) return true;
 
         const codTokens = rawCod.split(/[^a-z0-9]+/);
         const catTokens = rawCatFab.split(/[^a-z0-9]+/);
-        if (codTokens.includes(lowerSearch) || catTokens.includes(lowerSearch)) return true;
-        if (normSearch && (codTokens.map(normalizeString).includes(normSearch) || catTokens.map(normalizeString).includes(normSearch))) return true;
+        if (codTokens.some(t => t.includes(lowerSearch)) || catTokens.some(t => t.includes(lowerSearch))) return true;
+        if (normSearch && (codTokens.map(normalizeString).some(t => t.includes(normSearch)) || catTokens.map(normalizeString).some(t => t.includes(normSearch)))) return true;
 
         return false;
       };
@@ -6655,25 +6658,11 @@ function Dashboard() {
           const rawDesc = String(r.desc || '').toLowerCase();
 
           if (isExactContainsSearch) {
-            if (hasAsteriskCodeMatch) {
-              if (isItemCodeMatch(r)) {
-                searchScore = 1000;
-              } else {
-                continue; // Strictly exclude non-matching item codes
-              }
+            // Quando utilizado *termo* ou **termo**, realizar a busca SOMENTE pelo N° do item (Código do item ou N° Catálogo do Fabricante)
+            if (isItemCodeMatch(r)) {
+              searchScore = 1000;
             } else {
-              // When no item code matches the asterisk search term, search description strictly
-              const searchWords = lowerSearch.split(/\s+/).map(w => normalizeString(w)).filter(Boolean);
-              const matchDesc = normDesc.includes(normSearch) || rawDesc.includes(lowerSearch);
-              const matchDescWords = searchWords.length > 0 && searchWords.every(w => normDesc.includes(w) || rawDesc.includes(w));
-
-              if (matchDesc || matchDescWords) {
-                if (normDesc === normSearch || rawDesc === lowerSearch) searchScore = 900;
-                else if (normDesc.startsWith(normSearch)) searchScore = 700;
-                else searchScore = 500;
-              } else {
-                continue; // Exclude items that do NOT contain the term in description
-              }
+              continue; // Excluir estritamente itens cujo N° do item não contenha o termo pesquisado
             }
           } else if (hasExactCodeMatch) {
             if (normCod === normSearch || normCatFab === normSearch) {
@@ -7198,11 +7187,11 @@ function Dashboard() {
                   <div className="relative group">
                     <input 
                       type="text"
-                      placeholder="Pesquisar (*palavra* para busca contida)..."
+                      placeholder="Pesquisar (*termo* busca somente por N° do Item)..."
                       className="bg-brand-card dark:bg-zinc-800/50 border border-brand-border dark:border-white/5 rounded-xl pl-10 pr-10 py-2.5 text-[11px] font-black w-[310px] focus:w-[420px] focus:ring-4 focus:ring-brand-blue/10 focus:border-brand-blue/50 outline-none transition-all placeholder:text-brand-text-secondary/50 text-brand-text-primary dark:text-white shadow-soft hover:border-brand-blue/20"
                       value={searchTerm}
                       onChange={e => setSearchTerm(e.target.value)}
-                      title="Pesquise por N° Catálogo, Código ou Descrição. Use *termo* ou **termo** para filtrar estritamente itens que contêm o termo."
+                      title="Pesquise por N° Catálogo, Código ou Descrição. Use *termo* ou **termo** para buscar EXCLUSIVAMENTE pelo N° do item."
                     />
                     <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-brand-text-secondary opacity-50 group-focus-within:text-brand-blue group-focus-within:opacity-100 transition-all" />
                     {searchTerm && (
