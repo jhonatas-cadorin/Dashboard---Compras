@@ -6576,6 +6576,28 @@ function Dashboard() {
       const lowerSearch = cleanSearchTerm.toLowerCase();
       const normSearch = lowerSearch ? normalizeString(cleanSearchTerm) : '';
       
+      const isItemCodeMatch = (r: any) => {
+        if (!normSearch) return false;
+        const normCod = r._normCod || normalizeString(r.cod);
+        const normCatFab = r._normCatFab || normalizeString(r.num_cat_fab || '');
+        if (normCod === normSearch || normCatFab === normSearch) return true;
+
+        const rawCod = String(r.cod || '').toLowerCase().trim();
+        const rawCatFab = String(r.num_cat_fab || '').toLowerCase().trim();
+        if (rawCod === lowerSearch || rawCatFab === lowerSearch) return true;
+
+        const codTokens = rawCod.split(/[^a-z0-9]+/);
+        const catTokens = rawCatFab.split(/[^a-z0-9]+/);
+        if (codTokens.includes(lowerSearch) || catTokens.includes(lowerSearch)) return true;
+        if (normSearch && (codTokens.map(normalizeString).includes(normSearch) || catTokens.map(normalizeString).includes(normSearch))) return true;
+
+        return false;
+      };
+
+      const hasAsteriskCodeMatch = (isExactContainsSearch && normSearch)
+        ? enrichedInventoryRecords.some((r: any) => isItemCodeMatch(r))
+        : false;
+
       const hasExactCodeMatch = (!isExactContainsSearch && normSearch) ? enrichedInventoryRecords.some((r: any) => {
         const normCod = r._normCod || normalizeString(r.cod);
         const normCatFab = r._normCatFab || normalizeString(r.num_cat_fab || '');
@@ -6633,25 +6655,25 @@ function Dashboard() {
           const rawDesc = String(r.desc || '').toLowerCase();
 
           if (isExactContainsSearch) {
-            // When asterisks (* or **) are used, bring ONLY items that contain the word inside code, catalog fab, or description
-            const searchWords = lowerSearch.split(/\s+/).map(w => normalizeString(w)).filter(Boolean);
-            
-            const matchCod = normCod.includes(normSearch) || rawCod.includes(lowerSearch);
-            const matchCatFab = normCatFab.includes(normSearch) || rawCatFab.includes(lowerSearch);
-            const matchDesc = normDesc.includes(normSearch) || rawDesc.includes(lowerSearch);
-            const matchAllWords = searchWords.length > 0 && searchWords.every(w => 
-              normCod.includes(w) || normCatFab.includes(w) || normDesc.includes(w) ||
-              rawCod.includes(w) || rawCatFab.includes(w) || rawDesc.includes(w)
-            );
-
-            if (matchCod || matchCatFab || matchDesc || matchAllWords) {
-              if (normCod === normSearch || normCatFab === normSearch || rawCod === lowerSearch) searchScore = 1000;
-              else if (normDesc === normSearch || rawDesc === lowerSearch) searchScore = 900;
-              else if (normCod.startsWith(normSearch) || normCatFab.startsWith(normSearch)) searchScore = 800;
-              else if (normDesc.startsWith(normSearch)) searchScore = 700;
-              else searchScore = 500;
+            if (hasAsteriskCodeMatch) {
+              if (isItemCodeMatch(r)) {
+                searchScore = 1000;
+              } else {
+                continue; // Strictly exclude non-matching item codes
+              }
             } else {
-              continue; // Exclude items that do NOT contain the enclosed term
+              // When no item code matches the asterisk search term, search description strictly
+              const searchWords = lowerSearch.split(/\s+/).map(w => normalizeString(w)).filter(Boolean);
+              const matchDesc = normDesc.includes(normSearch) || rawDesc.includes(lowerSearch);
+              const matchDescWords = searchWords.length > 0 && searchWords.every(w => normDesc.includes(w) || rawDesc.includes(w));
+
+              if (matchDesc || matchDescWords) {
+                if (normDesc === normSearch || rawDesc === lowerSearch) searchScore = 900;
+                else if (normDesc.startsWith(normSearch)) searchScore = 700;
+                else searchScore = 500;
+              } else {
+                continue; // Exclude items that do NOT contain the term in description
+              }
             }
           } else if (hasExactCodeMatch) {
             if (normCod === normSearch || normCatFab === normSearch) {
