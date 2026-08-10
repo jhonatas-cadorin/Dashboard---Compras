@@ -6260,29 +6260,27 @@ function Dashboard() {
 
           autoTable(doc, {
             startY: currentY,
-            head: [['CÓDIGO', 'PRODUTO', 'UNIDADE', 'SALDO ATUAL', 'SUGESTÃO', 'QTD. COMPRA', 'ORIGEM NECESSIDADE']],
+            head: [['CÓDIGO', 'PRODUTO', 'UNIDADE', 'SALDO ATUAL', 'QTD. COMPRA', 'ORIGEM NECESSIDADE']],
             body: groupItems.map(r => [
               r.cod, 
               r.desc, 
               expandUnitAbbreviation(r.un), 
               (r.saldo || 0).toLocaleString('pt-BR'), 
-              (r.suggestedPurchase || 0).toLocaleString('pt-BR'), 
               (r.desiredQty || 0).toLocaleString('pt-BR'), 
               r.transferStatusLabel?.includes('Parcial') ? 'TRANSFERÊNCIA INSUFICIENTE' : (r.originReason || r.statusSignal || 'RUPTURA')
             ]),
-            foot: [['TOTAL DA FILIAL', `${groupItems.length} itens`, '', '', '', totalQty.toLocaleString('pt-BR'), '']],
+            foot: [['TOTAL DA FILIAL', `${groupItems.length} itens`, '', '', totalQty.toLocaleString('pt-BR'), '']],
             theme: 'grid',
             headStyles: { fillColor: [185, 28, 28], textColor: [255, 255, 255], fontSize: 7, halign: 'center', fontStyle: 'bold' },
             footStyles: { fillColor: [254, 242, 242], textColor: [185, 28, 28], fontSize: 7, halign: 'center', fontStyle: 'bold' },
             styles: { fontSize: 7, cellPadding: 2, halign: 'center' },
             columnStyles: { 
               0: { cellWidth: 22 },
-              1: { cellWidth: 95, halign: 'left' },
+              1: { cellWidth: 115, halign: 'left' },
               2: { cellWidth: 22 },
               3: { cellWidth: 25 },
-              4: { cellWidth: 25 },
-              5: { cellWidth: 30 },
-              6: { cellWidth: 50 }
+              4: { cellWidth: 30 },
+              5: { cellWidth: 55 }
             }
           });
           currentY = (doc as any).lastAutoTable.finalY + 8;
