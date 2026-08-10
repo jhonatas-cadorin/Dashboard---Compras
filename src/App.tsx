@@ -6466,7 +6466,7 @@ function Dashboard() {
       }
 
       const targetStock = totalProjected * 1.2; 
-      const minStockOrigin = avg * 2.5;
+      const minStockOrigin = avg * 4;
       const availableSurplus = Math.max(0, Math.floor(r.saldo - minStockOrigin));
       
       const suggestedPurchase = Math.max(0, Math.ceil(targetStock - r.saldo));
@@ -6482,7 +6482,7 @@ function Dashboard() {
       const others = (transferableMap[r.cod] || []).filter(opt => opt.filial !== r.filial.split(' - ')[0]);
       const transferables = others.map(o => ({
         ...o,
-        surplus: Math.max(0, Math.floor(o.saldo - (o.total_mov / 12) * 2.5))
+        surplus: Math.max(0, Math.floor(o.saldo - (o.total_mov / 12) * 4))
       })).filter(o => o.surplus > 0);
       
       const totalNetworkSurplus = transferables.reduce((acc, curr) => acc + curr.surplus, 0);
