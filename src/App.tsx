@@ -78,17 +78,26 @@ import {
   Check,
   MessageSquare,
   Phone,
-  Calendar
+  Calendar,
+  Info,
+  SlidersHorizontal,
+  Download
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
 import { AuthProvider, useAuth } from './lib/AuthContext';
 import UsersManagement from './components/UsersManagement';
 import AuditLogs from './components/AuditLogs';
+import MinMaxDashboardView from './components/MinMaxDashboardView';
+import { useVirtualScroll } from './utils/useVirtualScroll';
 
-type Module = 'dashboard' | 'predictive' | 'transfers' | 'purchases' | 'settings' | 'users' | 'audit' | 'logs' | 'permissions' | 'integrations';
+type Module = 'dashboard' | 'predictive' | 'transfers' | 'purchases' | 'sem_giro' | 'settings' | 'users' | 'audit' | 'logs' | 'permissions' | 'integrations';
 
 const MONTH_NAMES = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+const FULL_MONTH_NAMES = [
+  'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+  'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'
+];
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { 
@@ -104,10 +113,46 @@ import {
   Line,
   ComposedChart,
   AreaChart,
-  Area
+  Area,
+  ScatterChart,
+  Scatter,
+  ZAxis,
+  Legend,
+  ReferenceLine
 } from 'recharts';
 import { DashboardData, PurchaseRecord, AppMode } from './types';
-import { processFile, formatCurrency, formatFullCurrency } from './utils/processFile';
+import { processFile, formatCurrency, formatFullCurrency, downloadMinMaxTemplateExcel, cleanFilialName } from './utils/processFile';
+import { setItemSafe, getItemSafe } from './utils/storage';
+import { 
+  StatusPill, 
+  TransferStatusBadge, 
+  CRIT_LABELS, 
+  CRIT_COLORS_LIGHT, 
+  CRIT_COLORS_DARK, 
+  CRIT_COLORS, 
+  CRIT_ICONS 
+} from './components/StatusPill';
+import { ItemDetailModal } from './components/ItemDetailModal';
+import { TransferModal } from './components/TransferModal';
+import { FinanceDashboardView } from './components/FinanceDashboardView';
+import { PartnerDetailsModal } from './components/PartnerDetailsModal';
+import { GroupDetailsModal } from './components/GroupDetailsModal';
+import { SemGiroDashboardView } from './components/SemGiroDashboardView';
+import { PurchaseTransferDecisionModal, DecisionTransferAction } from './components/PurchaseTransferDecisionModal';
+import { PurchaseSweepModal } from './components/PurchaseSweepModal';
+import {
+  computeReservedBySourceMap,
+  getDonorOptionsForItem,
+  buildOptimalSplitPlan,
+  analyzePurchaseCartSweep,
+  getBranchRegion,
+  getRegionLabel,
+  isSameRegion,
+  getUnitCost,
+  getReservationKey,
+  DonorBranchOption,
+  PurchaseSweepCandidate,
+} from './utils/transferIntelligence';
 
 const GOOGLE_DRIVE_FILE_ID = "1hS4LpPqSavyxsK_B1PBiCxMcKnpNYyIT";
 const CSV_URL = `https://drive.google.com/uc?export=download&id=${GOOGLE_DRIVE_FILE_ID}`;
@@ -169,10 +214,10 @@ async function carregarPlanilha(): Promise<DashboardData | null> {
 
     if (!buffer) {
       // Try to return from cache if fetch fails
-      const cached = localStorage.getItem(CACHE_KEY);
+      const cached = await getItemSafe<DashboardData>(CACHE_KEY);
       if (cached) {
-        console.log("Falha na rede - carregando do cache local");
-        return JSON.parse(cached);
+        console.log("Falha na rede - carregando do cache seguro (IndexedDB)");
+        return cached;
       }
       throw new Error("Erro ao baixar planilha do Google Drive. Verifique se o arquivo está público (Qualquer pessoa com o link).");
     }
@@ -420,12 +465,12 @@ async function carregarPlanilha(): Promise<DashboardData | null> {
 
       if (foundMonthIndex === -1) return null;
 
-      const matchYear4 = normKey.match(/(?:^|[^0-9])(202[4-9]|203[0-5])(?:$|[^0-9])/);
+      const matchYear4 = normKey.match(/(?:^|[^0-9])(201[8-9]|202[0-9]|203[0-5])(?:$|[^0-9])/);
       if (matchYear4) {
         return { monthIndex: foundMonthIndex, year: parseInt(matchYear4[1], 10) };
       }
 
-      const matchYear2 = normKey.match(/(?:^|[^0-9])(2[4-9]|3[0-5])(?:$|[^0-9])/);
+      const matchYear2 = normKey.match(/(?:^|[^0-9])(1[8-9]|2[0-9]|3[0-5])(?:$|[^0-9])/);
       if (matchYear2) {
         return { monthIndex: foundMonthIndex, year: 2000 + parseInt(matchYear2[1], 10) };
       }
@@ -439,6 +484,11 @@ async function carregarPlanilha(): Promise<DashboardData | null> {
         const parsed = parseMonthAndYear(key);
         if (parsed && parsed.year !== null) {
           globalDetectedYearsSet.add(parsed.year);
+        } else {
+          const annualMatch = key.match(/(?:vendas?|movimento|sa[ií]das?|total|faturamento)?\s*[-_./\s]?\s*(201[8-9]|202[0-9]|203[0-5])(?:\s*\(?un\)?|\s*total)?$/i);
+          if (annualMatch) {
+            globalDetectedYearsSet.add(parseInt(annualMatch[1], 10));
+          }
         }
       });
     }
@@ -636,51 +686,30 @@ async function carregarPlanilha(): Promise<DashboardData | null> {
       inventoryRecords
     };
 
-    // Cache successfully parsed data
+    // Cache successfully parsed data in resilient storage (IndexedDB)
     try {
-      localStorage.setItem(CACHE_KEY, JSON.stringify(result));
+      await setItemSafe(CACHE_KEY, result);
     } catch (e) {
-      console.warn("Storage quota exceeded, cache ignored.");
+      console.warn("Storage IndexedDB aviso:", e);
     }
 
     return result;
   } catch (error) {
     console.error("Erro carregarPlanilha:", error);
     // Try to return from cache if error occurs
-    const cached = localStorage.getItem(CACHE_KEY);
-    if (cached) return JSON.parse(cached);
+    try {
+      const cached = await getItemSafe<DashboardData>(CACHE_KEY);
+      if (cached) return cached;
+    } catch (e) {
+      console.warn("Erro ao ler cache IndexedDB:", e);
+    }
     return null;
   }
 }
 
-// Utility to clean filial names according to user preference
-const cleanFilialName = (name: string) => {
-  if (!name) return '';
-  const cleaned = name
-    .replace(/COOPERATIVA DE CAFEICULTORES E AGROPECUARISTAS/gi, '')
-    .replace(/REDE COOXUPÉ\s*-\s*/gi, '')
-    .replace(/COOXUPE\s*-\s*/gi, '')
-    .trim();
-    
-  // If it has a hyphen, the part after it is usually the human-friendly name
-  const parts = cleaned.split(' - ');
-  if (parts.length > 1) {
-    return parts[1].trim().toUpperCase();
-  }
-  
-  // Fallback for simple hyphen
-  const simpleParts = cleaned.split('-');
-  if (simpleParts.length > 1 && simpleParts[0].length <= 5) {
-    return simpleParts[1].trim().toUpperCase();
-  }
-
-  return cleaned.toUpperCase();
-};
-
 const getBranchId = (name: string) => {
   if (!name) return 'GERAL';
-  // Use everything before " - " for unique identification if present, otherwise just trim and upper
-  return name.split(' - ')[0].split('-')[0].trim().toUpperCase();
+  return cleanFilialName(name).toUpperCase();
 };
 
 type Screen = 'selection' | 'upload' | 'processing' | 'dashboard' | 'error';
@@ -702,951 +731,6 @@ function normalizeString(str: string): string {
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]/g, "")
     .trim();
-}
-
-
-function ItemDetailModal({ 
-  item, 
-  data, 
-  onClose,
-  theme,
-  selectedFiliais = [],
-  filterAno = '',
-  addToCart,
-  removeFromCart,
-  isItemInCart,
-  cartItems,
-  allBranches = [],
-  setCartItems,
-  onOpenTransfers
-}: { 
-  item: any, 
-  data: DashboardData, 
-  onClose: () => void,
-  theme: 'light' | 'dark',
-  selectedFiliais?: string[],
-  filterAno?: string,
-  addToCart: (item: any, qty: number, sourceFilial?: string, forcePurchase?: boolean, autoSplit?: boolean) => void,
-  removeFromCart: (key: string) => void,
-  isItemInCart: (cod: string, filial: string) => boolean,
-  cartItems: any,
-  allBranches?: { code: string, fullName: string }[],
-  setCartItems?: React.Dispatch<React.SetStateAction<Record<string, any>>>,
-  onOpenTransfers?: () => void
-}) {
-  const sourceCode = item.filial ? item.filial.split(' - ')[0].trim() : '';
-
-  const computedAllBranches = useMemo(() => {
-    if (allBranches && allBranches.length > 0) return allBranches;
-    if (!data?.inventoryRecords) return [];
-    const map = new Map<string, string>();
-    data.inventoryRecords.forEach((ir: any) => {
-      if (!ir.filial) return;
-      const code = ir.filial.split(' - ')[0].trim();
-      if (code && !map.has(code)) {
-        map.set(code, ir.filial);
-      }
-    });
-    return Array.from(map.entries()).map(([code, fullName]) => ({ code, fullName }));
-  }, [allBranches, data]);
-
-  const availableDestinations = useMemo(() => {
-    return computedAllBranches.filter(b => b.code !== sourceCode);
-  }, [computedAllBranches, sourceCode]);
-
-  const [globalTransferQty, setGlobalTransferQty] = useState<number>(() => {
-    return item.suggestedPurchase > 0 ? item.suggestedPurchase : (item.saldo > 0 ? item.saldo : 1);
-  });
-
-  const [destSelections, setDestSelections] = useState<Record<string, { selected: boolean, qty: number }>>(() => {
-    const initial: Record<string, { selected: boolean, qty: number }> = {};
-    const defaultQty = item.suggestedPurchase > 0 ? item.suggestedPurchase : (item.saldo > 0 ? item.saldo : 1);
-    availableDestinations.forEach((b, idx) => {
-      initial[b.code] = { selected: false, qty: defaultQty };
-    });
-    return initial;
-  });
-
-  const handleToggleBranch = (code: string) => {
-    setDestSelections(prev => {
-      const current = prev[code] || { selected: false, qty: 0 };
-      const nextSelected = !current.selected;
-      const defaultQty = globalTransferQty > 0 ? globalTransferQty : 1;
-      return {
-        ...prev,
-        [code]: {
-          selected: nextSelected,
-          qty: nextSelected ? (current.qty > 0 ? current.qty : defaultQty) : 0
-        }
-      };
-    });
-  };
-
-  const handleBranchQtyChange = (code: string, newQty: number) => {
-    setDestSelections(prev => ({
-      ...prev,
-      [code]: {
-        selected: newQty > 0 ? true : (prev[code]?.selected || false),
-        qty: Math.max(0, newQty)
-      }
-    }));
-  };
-
-  const handleDistributeEqually = () => {
-    const selectedCodes = Object.entries(destSelections).filter(([_, v]) => (v as any).selected).map(([k]) => k);
-    if (selectedCodes.length === 0) return;
-    const share = Math.max(1, Math.floor(globalTransferQty / selectedCodes.length));
-    setDestSelections(prev => {
-      const updated = { ...prev };
-      selectedCodes.forEach(code => {
-        updated[code] = { selected: true, qty: share };
-      });
-      return updated;
-    });
-  };
-
-  const totalAllocated = (Object.values(destSelections) as { selected: boolean, qty: number }[]).reduce((acc, v) => acc + (v.selected ? Number(v.qty || 0) : 0), 0);
-  const countSelected = Object.values(destSelections).filter((v: any) => v.selected && v.qty > 0).length;
-
-  const handleConfirmTransfer = () => {
-    if (countSelected === 0) {
-      alert("Selecione pelo menos uma filial de destino e defina a quantidade.");
-      return;
-    }
-
-    if (totalAllocated <= 0) {
-      alert("A quantidade total a transferir deve ser maior que zero.");
-      return;
-    }
-
-    const newEntries: Record<string, any> = {};
-    const successDetails: string[] = [];
-
-    Object.entries(destSelections).forEach(([code, dataBranch]: [string, any]) => {
-      if (dataBranch.selected && dataBranch.qty > 0) {
-        const branchObj = availableDestinations.find(b => b.code === code);
-        const destFullName = branchObj?.fullName || `${code} - NÚCLEO`;
-
-        const destRecord = (data?.inventoryRecords || []).find(
-          (ir: any) => ir.cod === item.cod && (
-            ir.filial.startsWith(code) || 
-            getBranchId(ir.filial) === getBranchId(code) || 
-            cleanFilialName(ir.filial) === cleanFilialName(destFullName)
-          )
-        ) || {
-          ...item,
-          filial: destFullName,
-          saldo: 0,
-          total_mov: 0
-        };
-
-        const cartKey = `${item.cod}-${destRecord.filial}-${sourceCode}`;
-        newEntries[cartKey] = {
-          item: {
-            ...destRecord,
-            sourceSaldo: item.saldo
-          },
-          qty: dataBranch.qty,
-          sourceFilial: item.filial,
-          reason: item.total_mov === 0 ? 'Transferência - Item Sem Movimentação' : 'Transferência entre Unidades'
-        };
-
-        successDetails.push(`${dataBranch.qty} ${item.un || 'UN'} → Núcleo ${code}`);
-      }
-    });
-
-    if (setCartItems) {
-      setCartItems(prev => ({
-        ...prev,
-        ...newEntries
-      }));
-    }
-
-    alert(`✅ Transferência adicionada com sucesso!\n\nItem: #${item.cod} - ${item.desc}\nOrigem: ${cleanFilialName(item.filial)}\n\nDestinos:\n• ${successDetails.join('\n• ')}\n\nOs itens foram adicionados à lista de transferências.`);
-    
-    onClose();
-  };
-
-  const networkOptions = useMemo(() => {
-    const rawOptions = (data.inventoryRecords || [])
-      .filter(r => r.cod === item.cod && r.filial.split(' - ')[0] !== item.filial.split(' - ')[0]);
-
-    return rawOptions.map((rOriginal: any) => {
-      let r = { ...rOriginal };
-      if (filterAno && r.mesesByYear && r.mesesByYear[parseInt(filterAno, 10)]) {
-        const yearInt = parseInt(filterAno, 10);
-        r.meses = r.mesesByYear[yearInt];
-        r.total_mov = r.meses.reduce((a: number, b: number) => a + b, 0);
-        r.saldoTransferivel = Math.max(0, r.saldo - r.total_mov);
-      } else if (!filterAno && r.mesesByYear) {
-        const years = Object.keys(r.mesesByYear).map(y => parseInt(y, 10));
-        if (years.length > 0) {
-          const sumMeses = Array(12).fill(0);
-          years.forEach(yr => {
-            const yrMeses = r.mesesByYear![yr];
-            if (yrMeses) {
-              for (let m = 0; m < 12; m++) {
-                sumMeses[m] += yrMeses[m] || 0;
-              }
-            }
-          });
-          r.meses = sumMeses;
-          r.total_mov = r.meses.reduce((a: number, b: number) => a + b, 0);
-          r.saldoTransferivel = Math.max(0, r.saldo - r.total_mov);
-        }
-      }
-      return r;
-    }).filter(r => r.saldoTransferivel > 0)
-      .sort((a, b) => b.saldoTransferivel - a.saldoTransferivel);
-  }, [data.inventoryRecords, item, filterAno]);
-
-  const chartColors = useMemo(() => ({
-    stroke: theme === 'dark' ? "#3b82f6" : "#1d4ed8",
-    grid: theme === 'dark' ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)",
-    text: theme === 'dark' ? "#9ca3af" : "#334155",
-    tooltipBg: theme === 'dark' ? "#1f2937" : "#ffffff",
-    tooltipText: theme === 'dark' ? "#f9fafb" : "#0f172a"
-  }), [theme]);
-
-  const stats = [
-    { label: 'Saldo Atual', value: item.saldo.toLocaleString(), sub: item.un, icon: Package, color: 'text-brand-blue' },
-    { label: 'Movimento 12M', value: (item.total_mov || 0).toLocaleString(), sub: 'un', icon: RefreshCcw, color: 'text-brand-purple' },
-    { label: 'Média Mensal', value: ((item.total_mov || 0) / 12).toFixed(1), sub: 'un/mês', icon: Activity, color: 'text-brand-cyan' },
-    { label: 'Necessidade (4m)', value: (item.suggestedPurchase || 0).toLocaleString(), sub: 'sugestão', icon: ShoppingCart, color: 'text-brand-orange' },
-    { label: 'Cobertura', value: (item.cobertura || 0).toFixed(1), sub: 'meses', icon: Cpu, color: (item.cobertura || 0) < 1 ? 'text-brand-red' : 'text-brand-green' },
-  ];
-
-  const [recommendation, setRecommendation] = useState<string>(item.recommendation || 'Gerando recomendação inteligente...');
-  const [loadingAI, setLoadingAI] = useState(false);
-  const [selectedBranch, setSelectedBranch] = useState<any>(null);
-  const [localQty, setLocalQty] = useState<number>(item.suggestedPurchase || 1);
-
-  const selectedBranchesRecords = useMemo(() => {
-    if (!selectedFiliais || selectedFiliais.length === 0) return [];
-    const filtered = (data.inventoryRecords || []).filter(r => 
-      r.cod === item.cod && 
-      selectedFiliais.includes(r.filial)
-    );
-
-    return filtered.map((rOriginal: any) => {
-      let r = { ...rOriginal };
-      if (filterAno && r.mesesByYear && r.mesesByYear[parseInt(filterAno, 10)]) {
-        const yearInt = parseInt(filterAno, 10);
-        r.meses = r.mesesByYear[yearInt];
-        r.total_mov = r.meses.reduce((a: number, b: number) => a + (b || 0), 0);
-        r.media = r.total_mov / 12;
-        r.cobertura = r.media > 0 ? r.saldo / r.media : (r.saldo > 0 ? 99 : 0);
-      } else if (!filterAno && r.mesesByYear) {
-        const years = Object.keys(r.mesesByYear).map(y => parseInt(y, 10));
-        if (years.length > 0) {
-          const sumMeses = Array(12).fill(0);
-          years.forEach(yr => {
-            const yrMeses = r.mesesByYear![yr];
-            if (yrMeses) {
-              for (let m = 0; m < 12; m++) {
-                sumMeses[m] += yrMeses[m] || 0;
-              }
-            }
-          });
-          r.meses = sumMeses;
-          r.total_mov = r.meses.reduce((a: number, b: number) => a + (b || 0), 0);
-          r.media = r.total_mov / 12;
-          r.cobertura = r.media > 0 ? r.saldo / r.media : (r.saldo > 0 ? 99 : 0);
-        }
-      }
-      return r;
-    });
-  }, [data.inventoryRecords, item.cod, selectedFiliais, filterAno]);
-
-  useEffect(() => {
-    if (!item.recommendation && !loadingAI) {
-      setLoadingAI(true);
-      fetch('/api/ai/recommendation', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ item })
-      })
-      .then(res => {
-        if (!res.ok) {
-          throw new Error('Serviço de IA indisponível tempórariamente.');
-        }
-        return res.json();
-      })
-      .then(data => {
-        setRecommendation(data.recommendation || 'Não foi possível gerar uma recomendação no momento.');
-      })
-      .catch(err => {
-        console.error('AI Fetch Error:', err);
-        // Robust front-end semantic heuristic fallback if the backend completely fails or isn't reachable
-        const desc = item.desc || 'item';
-        const status = item.statusSignal || '';
-        const curva = item.curva || 'C';
-        const cobertura = parseFloat(item.cobertura) || 0;
-        
-        let localFallback = `Estoque equilibrado. Cobertura de ${cobertura.toFixed(1)} meses. Giro dentro do previsto para este item.`;
-        if (status === 'RUPTURA') {
-          localFallback = `Alerta de ruptura para ${desc}! Priorizar transferência imediata de outras filiais ou solicitar nova compra de urgência.`;
-        } else if (status === 'EXCESSO') {
-          localFallback = `Estoque em excesso detectado (${cobertura.toFixed(1)} meses). Suspender novos pedidos e focar na transferência para filiais necessitadas.`;
-        } else if (status === 'CRITICO') {
-          localFallback = `Giro de estoque crítico. Cobertura muito baixa (${cobertura.toFixed(1)} meses). Efetuar transferência urgente das filiais parcerias.`;
-        } else if (curva === 'A') {
-          localFallback = `Item estratégico Curva A. Manter nível ideal e programar reposição preventiva para evitar paradas operacionais.`;
-        } else if (status === 'SAUDAVEL') {
-          localFallback = `Item com estoque equilibrado. Manter acompanhamento regular de consumo sem necessidade de intervenção imediata.`;
-        }
-        setRecommendation(localFallback);
-      })
-      .finally(() => setLoadingAI(false));
-    }
-  }, [item]);
-
-  return (
-    <div 
-      className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/40 dark:bg-black/80 backdrop-blur-md" 
-      onClick={onClose}
-    >
-      <motion.div 
-        initial={{ opacity: 0, scale: 0.95, y: 20 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.95, y: 20 }}
-        className="bg-brand-container border border-brand-border w-full max-w-4xl max-h-[85vh] overflow-hidden rounded-[2rem] shadow-2xl flex flex-col premium-glass"
-        onClick={e => e.stopPropagation()}
-      >
-        {/* Compact Executive Header */}
-        <div className="flex items-start md:items-center justify-between px-8 py-5 border-b border-brand-border bg-black/[0.02] dark:bg-black/20">
-          <div className="flex items-start md:items-center gap-5 flex-1 min-w-0 mr-4">
-            <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-black text-sm shadow-sm border shrink-0 ${
-              item.curva === 'A' ? 'bg-brand-purple text-white border-purple-400/20' :
-              item.curva === 'B' ? 'bg-brand-blue text-white border-blue-400/20' :
-              'bg-black/5 dark:bg-black/40 border-brand-border text-brand-text-secondary'
-            }`}>
-              {item.curva}
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="flex flex-wrap items-center gap-3 mb-0.5">
-                <span className="text-[9px] font-black text-brand-text-secondary opacity-40 uppercase tracking-widest font-mono">CODE: #{item.cod}</span>
-                {item.num_cat_fab && (
-                  <>
-                    <div className="h-1 w-1 rounded-full bg-brand-border hidden sm:block" />
-                    <span className="text-[9px] font-black text-brand-blue uppercase tracking-widest font-mono bg-brand-blue/10 px-2 py-0.5 rounded border border-brand-blue/20">
-                      CATÁLOGO FAB: {item.num_cat_fab}
-                    </span>
-                  </>
-                )}
-                <div className="h-1 w-1 rounded-full bg-brand-border hidden sm:block" />
-                <span className="text-[9px] font-black text-brand-blue uppercase tracking-widest font-mono">
-                  {cleanFilialName(item.filial)}
-                </span>
-              </div>
-              <h2 className="text-base md:text-[20px] font-black text-brand-text-primary leading-tight break-words py-1 select-all" title={item.desc}>{item.desc}</h2>
-            </div>
-          </div>
-          <div className="flex items-center gap-4">
-             <div className="hidden md:flex gap-2">
-                {item.statusSignal && (
-                  <span className="px-3 py-1 rounded-full bg-brand-blue/10 text-brand-blue text-[8px] font-black uppercase tracking-wider border border-brand-blue/20">
-                    {item.statusSignal}
-                  </span>
-                )}
-             </div>
-             <button 
-                onClick={onClose}
-                className="p-2 hover:bg-black/5 dark:hover:bg-white/5 rounded-xl transition-colors text-brand-text-secondary hover:text-brand-text-primary"
-              >
-                <X className="w-5 h-5" />
-              </button>
-          </div>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-6 space-y-6 custom-scrollbar">
-          {/* Mini Cards Grid */}
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-            {stats.map((stat, idx) => (
-              <div key={idx} className="bg-brand-card dark:bg-brand-card/30 border border-brand-border dark:border-white/5 p-3.5 rounded-2xl flex flex-col hover:border-brand-blue/20 transition-all group shadow-sm">
-                 <div className="flex justify-between items-start mb-2">
-                    <span className="text-[7px] font-black text-brand-text-secondary uppercase tracking-[0.1em] font-mono opacity-80 dark:opacity-60">{stat.label}</span>
-                    <stat.icon className={`w-3.5 h-3.5 ${stat.color} opacity-60 dark:opacity-40 group-hover:opacity-100 transition-opacity`} />
-                 </div>
-                 <div className="flex items-baseline gap-1">
-                    <span className={`text-[17px] font-black tracking-tight ${stat.color}`}>{stat.value}</span>
-                    <span className="text-[8px] font-black text-brand-text-secondary uppercase opacity-30 truncate">{stat.sub}</span>
-                 </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Chart Area */}
-            <div className="lg:col-span-12 xl:col-span-7 bg-brand-card dark:bg-brand-card/20 border border-brand-border rounded-[1.5rem] p-5 shadow-sm">
-              <div className="flex justify-between items-center mb-6">
-                <h3 className="text-[9px] font-black text-brand-text-secondary uppercase tracking-widest flex items-center gap-2">
-                   <BarChart2 className="w-3.5 h-3.5 text-brand-blue" />
-                   Evolução Histórica (12 Meses) — {selectedBranch ? cleanFilialName(selectedBranch.filial) : cleanFilialName(item.filial)}
-                </h3>
-                {selectedBranch && (
-                  <button 
-                    onClick={() => setSelectedBranch(null)}
-                    className="text-[9px] font-black text-brand-blue uppercase tracking-widest hover:underline hover:brightness-110 active:scale-95 transition-all"
-                  >
-                    Ver Origem ({cleanFilialName(item.filial)})
-                  </button>
-                )}
-              </div>
-              <div className="h-[180px]">
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={(selectedBranch ? selectedBranch.meses : item.meses)?.map((v: number, i: number) => ({ name: MONTH_NAMES[i], value: v })) || []}>
-                    <defs>
-                      <linearGradient id="detailHist" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor={selectedBranch ? "#10b981" : "#3b82f6"} stopOpacity={0.2}/>
-                        <stop offset="95%" stopColor={selectedBranch ? "#10b981" : "#3b82f6"} stopOpacity={0}/>
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke={chartColors.grid} vertical={false} />
-                    <XAxis 
-                       dataKey="name" 
-                       axisLine={false} 
-                       tickLine={false} 
-                       tick={{ fill: chartColors.text, fontSize: 8, fontWeight: 700 }}
-                    />
-                    <YAxis hide />
-                    <Tooltip 
-                       contentStyle={{ backgroundColor: chartColors.tooltipBg, border: `1px solid ${chartColors.grid}`, borderRadius: '12px', color: chartColors.tooltipText }}
-                       itemStyle={{ color: chartColors.tooltipText, fontSize: '10px', fontWeight: 700 }}
-                    />
-                    <Area 
-                       type="monotone" 
-                       dataKey="value" 
-                       stroke={selectedBranch ? "#10b981" : chartColors.stroke} 
-                       strokeWidth={2}
-                       fillOpacity={1} 
-                       fill="url(#detailHist)" 
-                    />
-                  </AreaChart>
-                </ResponsiveContainer>
-              </div>
-            </div>
-
-            {/* Network Area */}
-            <div className="lg:col-span-12 xl:col-span-5 bg-brand-card dark:bg-brand-card/20 border border-brand-border rounded-[1.5rem] p-5 shadow-sm flex flex-col">
-              <h3 className="text-[9px] font-black text-brand-text-secondary uppercase tracking-widest mb-5 flex items-center gap-2">
-                 <Zap className="w-3.5 h-3.5 text-brand-green" />
-                 Oportunidade na Rede (CLIQUE PARA VER GRÁFICO)
-              </h3>
-              <div className="flex-1 space-y-2 overflow-y-auto max-h-[180px] pr-2 custom-scrollbar">
-                {networkOptions.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center h-full opacity-40 dark:opacity-30 text-center py-4">
-                    <PackageSearch className="w-6 h-6 mb-2" />
-                    <span className="text-[8px] font-black uppercase tracking-widest">Sem saldo integrado</span>
-                  </div>
-                ) : (
-                  <React.Fragment>
-                    {networkOptions.map((opt, i) => {
-                      const isSelected = selectedBranch?.filial === opt.filial;
-                      return (
-                        <button 
-                          key={i} 
-                          type="button"
-                          onClick={() => {
-                            setSelectedBranch(prev => prev?.filial === opt.filial ? null : opt);
-                          }}
-                          className={`w-full flex justify-between items-center px-3 py-2.5 rounded-xl border transition-all text-left group ${
-                            isSelected 
-                              ? 'border-brand-blue bg-brand-blue/[0.04] dark:bg-brand-blue/[0.08] shadow-sm' 
-                              : 'border-brand-border dark:border-white/5 bg-brand-bg/40 dark:bg-white/5 hover:border-brand-green/30 hover:bg-brand-hover dark:hover:bg-white/[0.05]'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <div className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center transition-colors ${
-                              isSelected ? 'border-brand-blue bg-brand-blue' : 'border-brand-border'
-                            }`}>
-                              {isSelected && <div className="w-1.5 h-1.5 rounded-full bg-white" />}
-                            </div>
-                            <span className="text-[10px] font-bold text-brand-text-primary uppercase">{cleanFilialName(opt.filial)}</span>
-                          </div>
-                          <div className="flex items-center gap-1.5 min-w-[60px] justify-end font-mono">
-                             <span className="text-xs font-black text-brand-green">{opt.saldoTransferivel.toLocaleString()}</span>
-                             <span className="text-[7px] font-black text-brand-text-secondary opacity-40 dark:opacity-30 uppercase">{opt.un}</span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </React.Fragment>
-                )}
-              </div>
-              {networkOptions.length > 0 && (
-                <div className="mt-4 pt-3 border-t border-brand-border flex justify-between items-center">
-                  <span className="text-[8px] font-black text-brand-text-secondary uppercase tracking-[0.1em] opacity-50 dark:opacity-40">Total Transferível</span>
-                  <div className="flex items-baseline gap-1 text-brand-text-primary font-black">
-                     <span className="text-base tracking-tighter">{networkOptions.reduce((acc, curr) => acc + curr.saldoTransferivel, 0).toLocaleString()}</span>
-                     <span className="text-[8px] uppercase opacity-50 dark:opacity-40">{item.un}</span>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* AI Recommendation Section */}
-          <div className="p-5 rounded-2xl bg-brand-blue/[0.03] border border-brand-blue/10 relative overflow-hidden group">
-             <div className="absolute top-0 right-0 p-4 opacity-[0.03] group-hover:scale-110 transition-transform">
-                <Sparkles className="w-12 h-12 text-brand-blue" />
-             </div>
-             <div className="flex items-start gap-4 relative z-10">
-                <div className="w-10 h-10 bg-brand-blue/5 rounded-xl flex items-center justify-center shrink-0 border border-brand-blue/20">
-                  {loadingAI ? <RefreshCw className="w-5 h-5 text-brand-blue animate-spin" /> : <ShieldCheck className="w-5 h-5 text-brand-blue" />}
-                </div>
-                <div>
-                  <h4 className="text-[8px] font-black text-brand-blue uppercase tracking-[0.2em] font-mono mb-1.5 flex items-center gap-1.5">
-                    <Cpu className="w-3 h-3" /> ESTRATÉGIA RECOMENDADA
-                  </h4>
-                  <p className={`text-sm font-medium text-brand-text-primary italic leading-snug transition-opacity duration-500 ${loadingAI ? 'opacity-40' : 'opacity-90'}`}>
-                    "{recommendation}"
-                  </p>
-                </div>
-             </div>
-          </div>
-
-          {/* Movimentação das Filiais Selecionadas no Filtro */}
-          <AnimatePresence>
-            {selectedBranchesRecords.length > 0 && (
-              <motion.div 
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: 'auto' }}
-                exit={{ opacity: 0, height: 0 }}
-                transition={{ duration: 0.3 }}
-                className="p-5 rounded-2xl bg-brand-purple/[0.03] border border-brand-purple/20 space-y-4 relative overflow-hidden group"
-              >
-                <div className="flex justify-between items-center">
-                  <h4 className="text-[10px] font-black text-brand-purple uppercase tracking-[0.2em] font-mono flex items-center gap-1.5">
-                    <Activity className="w-4 h-4" /> MOVIMENTAÇÃO DAS FILIAIS DO FILTRO
-                  </h4>
-                  <span className="text-[8px] font-black bg-brand-purple/10 text-brand-purple px-2 py-0.5 rounded-full uppercase tracking-wider font-mono">
-                    {selectedBranchesRecords.length} filiais ativas
-                  </span>
-                </div>
-
-                <div className="space-y-4 max-h-[350px] overflow-y-auto pr-1 custom-scrollbar">
-                  {selectedBranchesRecords.map((br, index) => (
-                    <div 
-                      key={index} 
-                      className="p-4 rounded-xl bg-white/5 dark:bg-black/20 border border-brand-border dark:border-white/5 space-y-3"
-                    >
-                      <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-2 border-b border-brand-border dark:border-white/5 pb-2">
-                        <span className="text-[10px] font-black text-brand-text-primary dark:text-white uppercase font-mono">
-                          {cleanFilialName(br.filial)}
-                        </span>
-                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[9px] font-bold text-brand-text-secondary uppercase">
-                          <span>Estoque: <strong className="text-brand-text-primary dark:text-white font-black">{br.saldo.toLocaleString()} {br.un}</strong></span>
-                          <span>Média: <strong className="text-brand-text-primary dark:text-white font-black">{(br.media || 0).toFixed(1)}/mês</strong></span>
-                          <span>Cobertura: <strong className={`${br.cobertura < 1 ? 'text-brand-red' : 'text-brand-green'} font-black`}>{(br.cobertura || 0).toFixed(1)} meses</strong></span>
-                        </div>
-                      </div>
-                      
-                      {/* Monthly columns */}
-                      <div className="overflow-x-auto custom-scrollbar">
-                        <div className="flex gap-1.5 pb-1 min-w-[550px] justify-between">
-                          {MONTH_NAMES.map((name, i) => {
-                            const val = br.meses?.[i] || 0;
-                            return (
-                              <div key={i} className="flex-1 min-w-[40px] text-center bg-white/5 dark:bg-black/10 py-1.5 rounded-lg border border-brand-border/10">
-                                <div className="text-[7px] font-black text-brand-text-secondary/55 uppercase font-mono">{name}</div>
-                                <div className={`text-[9px] font-black mt-0.5 ${val > 0 ? 'text-brand-purple' : 'text-brand-text-secondary opacity-30'}`}>
-                                  {val.toLocaleString()}
-                                </div>
-                              </div>
-                            );
-                          })}
-                          <div className="flex-1 min-w-[50px] text-center bg-brand-purple/10 dark:bg-brand-purple/20 py-1.5 rounded-lg border border-brand-purple/30">
-                            <div className="text-[7px] font-black text-brand-purple uppercase font-mono">ANUAL</div>
-                            <div className="text-[9px] font-black mt-0.5 text-brand-purple font-mono">
-                              {(br.meses?.reduce((a: number, b: number) => a + (b || 0), 0) || 0).toLocaleString()}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
-
-          {/* Detailed Selected Branch Movement Section */}
-          <AnimatePresence>
-            {selectedBranch && (
-              <motion.div 
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: 'auto' }}
-                exit={{ opacity: 0, height: 0 }}
-                transition={{ duration: 0.3 }}
-                className="p-5 rounded-2xl bg-brand-green/[0.03] border border-brand-green/20 relative overflow-hidden group space-y-4"
-              >
-                <div className="flex justify-between items-center">
-                  <h4 className="text-[10px] font-black text-brand-green uppercase tracking-[0.2em] font-mono flex items-center gap-1.5">
-                    <Activity className="w-4 h-4" /> MOVIMENTAÇÃO DETALHADA — {cleanFilialName(selectedBranch.filial)}
-                  </h4>
-                  <button 
-                    onClick={() => setSelectedBranch(null)}
-                    className="text-[9px] font-black text-brand-red uppercase tracking-widest hover:underline hover:brightness-110 active:scale-95 transition-all flex items-center gap-1"
-                  >
-                    <X className="w-3 h-3" /> Limpar Filtro
-                  </button>
-                </div>
-
-                {/* Sub-KPIs grid of the selected branch */}
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-white/5 dark:bg-black/10 p-3 rounded-xl border border-brand-border dark:border-white/5">
-                  <div className="flex flex-col">
-                    <span className="text-[8px] font-black text-brand-text-secondary uppercase tracking-wider">Estoque Atual</span>
-                    <span className="text-sm font-black text-brand-text-primary dark:text-white">
-                      {selectedBranch.saldo.toLocaleString()} <span className="text-[9px] font-bold text-brand-text-secondary">{selectedBranch.un}</span>
-                    </span>
-                  </div>
-                  <div className="flex flex-col">
-                    <span className="text-[8px] font-black text-brand-text-secondary uppercase tracking-wider">Movimentação 12M</span>
-                    <span className="text-sm font-black text-brand-text-primary dark:text-white">
-                      {selectedBranch.total_mov.toLocaleString()} <span className="text-[9px] font-bold text-brand-text-secondary">{selectedBranch.un}</span>
-                    </span>
-                  </div>
-                  <div className="flex flex-col">
-                    <span className="text-[8px] font-black text-brand-text-secondary uppercase tracking-wider">Média Mensal</span>
-                    <span className="text-sm font-black text-brand-text-primary dark:text-white">
-                      {(selectedBranch.media || 0).toFixed(1)} <span className="text-[9px] font-bold text-brand-text-secondary">{selectedBranch.un}/mês</span>
-                    </span>
-                  </div>
-                  <div className="flex flex-col">
-                    <span className="text-[8px] font-black text-brand-text-secondary uppercase tracking-wider">Cobertura</span>
-                    <span className="text-sm font-black text-brand-text-primary dark:text-white">
-                      {(selectedBranch.cobertura || 0).toFixed(1)} <span className="text-[9px] font-bold text-brand-text-secondary">meses</span>
-                    </span>
-                  </div>
-                </div>
-
-                {/* Monthly details of selected branch */}
-                <div className="overflow-x-auto custom-scrollbar">
-                  <div className="flex gap-2 pb-1 min-w-[600px] justify-between">
-                    {MONTH_NAMES.map((name, i) => {
-                      const val = selectedBranch.meses?.[i] || 0;
-                      return (
-                        <div key={i} className="flex-1 min-w-[45px] text-center bg-white/5 dark:bg-black/20 py-2 rounded-lg border border-brand-border dark:border-white/5">
-                          <div className="text-[8px] font-black text-brand-text-secondary/60 uppercase font-mono">{name}</div>
-                          <div className={`text-[10px] font-black mt-1 ${val > 0 ? 'text-brand-green' : 'text-brand-text-secondary opacity-40'}`}>
-                            {val.toLocaleString()}
-                          </div>
-                        </div>
-                      );
-                    })}
-                    <div className="flex-1 min-w-[55px] text-center bg-brand-green/10 dark:bg-brand-green/20 py-2 rounded-lg border border-brand-green/30">
-                      <div className="text-[8px] font-black text-brand-green uppercase font-mono">ANUAL</div>
-                      <div className="text-[10px] font-black mt-1 text-brand-green font-mono">
-                        {(selectedBranch.meses?.reduce((a: number, b: number) => a + (b || 0), 0) || 0).toLocaleString()}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
-
-          {/* Options for multi-branch transfer in product history modal */}
-          <div className="p-6 rounded-2xl bg-brand-green/[0.03] dark:bg-brand-green/[0.05] border border-brand-green/20 space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 bg-brand-green/20 text-brand-green rounded-xl flex items-center justify-center border border-brand-green/30 shrink-0">
-                  <RefreshCcw className="w-5 h-5" />
-                </div>
-                <div>
-                  <h4 className="text-[11px] font-black text-brand-green uppercase tracking-[0.2em] font-mono">
-                    SOLICITAR TRANSFERÊNCIA ENTRE FILIAIS
-                  </h4>
-                  <p className="text-[10px] font-bold text-brand-text-secondary opacity-80">
-                    Escolha as filiais de destino e quantidades para enviar a partir de <strong className="text-brand-text-primary dark:text-white">{cleanFilialName(item.filial)}</strong>:
-                  </p>
-                </div>
-              </div>
-
-              {countSelected > 0 && (
-                <button
-                  type="button"
-                  onClick={handleDistributeEqually}
-                  className="px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider bg-brand-green/10 text-brand-green hover:bg-brand-green hover:text-white border border-brand-green/30 transition-all self-start sm:self-auto cursor-pointer"
-                >
-                  Distribuir Igualmente ({globalTransferQty})
-                </button>
-              )}
-            </div>
-
-            {/* Branch Selection Grid */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-              {availableDestinations.map((b) => {
-                const sel = destSelections[b.code] || { selected: false, qty: 0 };
-                const isSelected = sel.selected;
-                const currentBranchQty = sel.qty;
-
-                const destRec = (data?.inventoryRecords || []).find(
-                  (ir: any) => ir.cod === item.cod && (
-                    ir.filial.startsWith(b.code) || 
-                    getBranchId(ir.filial) === getBranchId(b.code) || 
-                    cleanFilialName(ir.filial) === cleanFilialName(b.fullName)
-                  )
-                );
-                const destSaldo = destRec ? destRec.saldo : 0;
-
-                return (
-                  <div
-                    key={b.code}
-                    onClick={() => handleToggleBranch(b.code)}
-                    className={`p-3.5 rounded-xl border transition-all cursor-pointer flex flex-col justify-between gap-3 ${
-                      isSelected
-                        ? 'border-brand-green bg-brand-green/10 dark:bg-brand-green/20 shadow-md ring-1 ring-brand-green/50'
-                        : 'border-brand-border/40 dark:border-white/10 bg-white/50 dark:bg-black/20 hover:border-brand-green/40'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => {}} // Driven by parent div click
-                          className="w-4 h-4 rounded text-brand-green focus:ring-brand-green accent-brand-green cursor-pointer"
-                        />
-                        <span className="text-xs font-black uppercase text-brand-text-primary dark:text-white">
-                          Núcleo {b.code}
-                        </span>
-                      </div>
-                      <span className="text-[9px] font-mono text-brand-text-secondary">
-                        Saldo: <b className="text-brand-text-primary dark:text-white">{destSaldo}</b>
-                      </span>
-                    </div>
-
-                    {isSelected && (
-                      <div
-                        className="flex items-center justify-between pt-2 border-t border-brand-green/20"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <span className="text-[9px] font-black text-brand-green uppercase tracking-widest">Qtd a mandar:</span>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => handleBranchQtyChange(b.code, currentBranchQty - 1)}
-                            className="w-6 h-6 rounded bg-brand-green/20 text-brand-green font-black text-xs hover:bg-brand-green hover:text-white transition-all flex items-center justify-center cursor-pointer"
-                          >
-                            -
-                          </button>
-                          <input
-                            type="number"
-                            min={1}
-                            value={currentBranchQty}
-                            onChange={(e) => handleBranchQtyChange(b.code, parseInt(e.target.value) || 0)}
-                            className="w-14 text-center text-xs font-black bg-white dark:bg-black/60 border border-brand-green/40 rounded-lg py-0.5 outline-none focus:ring-1 focus:ring-brand-green text-brand-text-primary dark:text-white"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleBranchQtyChange(b.code, currentBranchQty + 1)}
-                            className="w-6 h-6 rounded bg-brand-green/20 text-brand-green font-black text-xs hover:bg-brand-green hover:text-white transition-all flex items-center justify-center cursor-pointer"
-                          >
-                            +
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Action Bar inside Transfer Section */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-brand-green/20">
-              <div className="text-xs text-brand-text-secondary font-bold">
-                Total selecionado: <b className="text-brand-green font-black text-sm">{totalAllocated} {item.un || 'UN'}</b> para <b className="text-brand-text-primary dark:text-white">{countSelected} filial(ais)</b>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleConfirmTransfer}
-                disabled={countSelected === 0 || totalAllocated <= 0}
-                className="w-full sm:w-auto px-6 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest text-white bg-brand-green hover:brightness-110 active:scale-95 transition-all shadow-lg shadow-brand-green/20 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                <RefreshCcw className="w-4 h-4" /> Adicionar para Transferência
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div className="px-8 py-4 border-t border-brand-border bg-black/[0.02] dark:bg-black/20 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-4">
-            <div className="flex flex-col gap-0.5">
-              <span className="text-[8px] font-bold text-brand-text-secondary uppercase tracking-widest opacity-60">Qtd. Desejada</span>
-              <input 
-                type="number"
-                className="w-20 bg-white/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-2.5 py-1.5 text-xs font-black text-brand-text-primary dark:text-white focus:border-brand-blue outline-none transition-all shadow-sm"
-                value={localQty}
-                onChange={(e) => setLocalQty(Math.max(0, parseInt(e.target.value) || 0))}
-              />
-            </div>
-
-            {isItemInCart(item.cod, item.filial) ? (
-              <button 
-                onClick={() => {
-                  removeFromCart(`${item.cod}-${item.filial}`);
-                }}
-                className="px-6 h-[34px] bg-brand-red text-white rounded-xl text-[9px] font-black uppercase tracking-widest transition-all shadow-md hover:brightness-110 flex items-center gap-2"
-              >
-                <X className="w-3.5 h-3.5" /> Remover do Carrinho
-              </button>
-            ) : (
-              <button 
-                onClick={() => {
-                  if (selectedBranch) {
-                    // select item for transfer when filial is selected
-                    addToCart(item, localQty, selectedBranch.filial);
-                  } else {
-                    // add item to purchase when it is to be purchased
-                    addToCart(item, localQty, undefined, true);
-                  }
-                }}
-                className={`px-6 h-[34px] text-white rounded-xl text-[9px] font-black uppercase tracking-widest transition-all shadow-md hover:brightness-110 flex items-center gap-2 ${
-                  selectedBranch ? 'bg-brand-green' : 'bg-brand-blue'
-                }`}
-              >
-                <ShoppingCart className="w-3.5 h-3.5" />
-                {selectedBranch ? `Adicionar Transferência (${cleanFilialName(selectedBranch.filial)})` : 'Adicionar Compra'}
-              </button>
-            )}
-          </div>
-
-          <div className="flex gap-2">
-            <button 
-              onClick={onClose}
-              className="px-6 py-2 bg-black/5 dark:bg-white/5 border border-brand-border hover:bg-black/10 dark:hover:bg-white/10 rounded-xl text-[9px] font-black uppercase tracking-widest transition-all text-brand-text-secondary"
-            >
-              Fechar Visualização
-            </button>
-            <button 
-              onClick={onClose}
-              className="px-8 py-2 bg-brand-blue text-white rounded-xl text-[9px] font-black uppercase tracking-widest transition-all shadow-md hover:brightness-110"
-            >
-              Exportar Análise
-            </button>
-          </div>
-        </div>
-      </motion.div>
-    </div>
-  );
-}
-
-const CRIT_LABELS: Record<string, string> = {
-  URGENTE: 'Ruptura',
-  RUPTURA: 'Ruptura',
-  COMPRAR_JA: 'Crítico',
-  'REPOSIÇÃO': 'Reposição',
-  COMPRAR_BREVE: 'Preventivo',
-  OK: 'Saudável',
-  'SAUDÁVEL': 'Saudável',
-  ESTOQUE_ALTO: 'Excesso',
-  EXCESSO: 'Excesso',
-  SEM_MOVIMENTO: 'Sem Movimento',
-  SEM_DEMANDA: 'Sem Demanda',
-  'CRÍTICO': 'Risco Crítico',
-  'MÉDIO': 'Risco Médio',
-  'BAIXO': 'Risco Baixo'
-};
-
-const CRIT_COLORS_LIGHT: Record<string, string> = {
-  URGENTE: '#b91c1c',       // Red 700 (High contrast)
-  RUPTURA: '#b91c1c',       // Red 700
-  COMPRAR_JA: '#b45309',     // Amber 700
-  'REPOSIÇÃO': '#b45309',    // Amber 700
-  COMPRAR_BREVE: '#0f766e',  // Teal 700
-  OK: '#15803d',             // Green 700
-  'SAUDÁVEL': '#15803d',     // Green 700
-  ESTOQUE_ALTO: '#6d28d9',   // Purple 700
-  EXCESSO: '#6d28d9',        // Purple 700
-  SEM_MOVIMENTO: '#475569',  // Slate 600
-  SEM_DEMANDA: '#64748b',    // Slate 500
-  'CRÍTICO': '#be123c',      // Rose 700
-  'MÉDIO': '#b45309',        // Amber 700
-  'BAIXO': '#15803d'         // Green 700
-};
-
-const CRIT_COLORS_DARK: Record<string, string> = {
-  URGENTE: '#f87171',       // Red 400
-  RUPTURA: '#f87171',       // Red 400
-  COMPRAR_JA: '#fbbf24',     // Amber 400
-  'REPOSIÇÃO': '#fbbf24',    // Amber 400
-  COMPRAR_BREVE: '#22d3ee',  // Cyan 400
-  OK: '#34d399',             // Emerald 400
-  'SAUDÁVEL': '#34d399',     // Emerald 400
-  ESTOQUE_ALTO: '#a78bfa',   // Purple 400
-  EXCESSO: '#a78bfa',        // Purple 400
-  SEM_MOVIMENTO: '#94a3b8',  // Slate 400
-  SEM_DEMANDA: '#94a3b8',    // Slate 400
-  'CRÍTICO': '#fb7185',      // Rose 400
-  'MÉDIO': '#fbbf24',        // Amber 400
-  'BAIXO': '#34d399'         // Emerald 400
-};
-
-// Standard fallback color map for any un-themed references
-const CRIT_COLORS = CRIT_COLORS_DARK;
-
-const CRIT_ICONS: Record<string, any> = {
-  URGENTE: AlertCircle,
-  RUPTURA: AlertCircle,
-  COMPRAR_JA: AlertTriangle,
-  'REPOSIÇÃO': AlertTriangle,
-  COMPRAR_BREVE: Clock,
-  OK: CheckCircle2,
-  'SAUDÁVEL': CheckCircle2,
-  ESTOQUE_ALTO: TrendingUp,
-  EXCESSO: TrendingUp,
-  SEM_MOVIMENTO: EyeOff,
-  SEM_DEMANDA: EyeOff,
-  'CRÍTICO': AlertCircle,
-  'MÉDIO': Activity,
-  'BAIXO': CheckCircle2
-};
-
-function StatusPill({ status, theme }: { status: string, theme: 'light' | 'dark' }) {
-  const normStatus = (status || '').toUpperCase();
-  const label = CRIT_LABELS[normStatus] || status;
-  const isDark = theme === 'dark';
-  const colorMap = isDark ? CRIT_COLORS_DARK : CRIT_COLORS_LIGHT;
-  const color = colorMap[normStatus] || (isDark ? '#a1a1aa' : '#71717a');
-  const Icon = CRIT_ICONS[normStatus] || Activity;
-
-  // Background is slightly more solid in light mode to provide depth and beautiful visual hierarchy
-  const bgOpacity = isDark ? '15' : '12';
-  const borderOpacity = isDark ? '30' : '20';
-
-  return (
-    <span 
-      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[9px] font-black uppercase tracking-[0.1em] border shadow-sm transition-all hover:scale-105"
-      style={{ 
-        backgroundColor: `${color}${bgOpacity}`, 
-        color: color, 
-        borderColor: `${color}${borderOpacity}`
-      }}
-    >
-      <div className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ backgroundColor: color }} />
-      <Icon className="w-3 h-3" />
-      {label}
-    </span>
-  );
-}
-
-function TransferStatusBadge({ label }: { label: string }) {
-  if (!label || label === '-') return null;
-  const isPartial = label.includes('Parcial') || label.includes('Compra');
-  
-  return (
-    <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[8px] font-black uppercase tracking-widest border transition-all hover:brightness-110 cursor-default ${
-      isPartial 
-        ? 'bg-brand-orange/10 text-brand-orange border-brand-orange/20 shadow-orange-500/5' 
-        : 'bg-brand-green/10 text-brand-green border-brand-green/20 shadow-green-500/5'
-    }`}>
-      {isPartial ? <RefreshCcw className="w-2.5 h-2.5" /> : <ShieldCheck className="w-2.5 h-2.5" />}
-      {label}
-    </span>
-  );
 }
 
 function InventoryDashboardView({ 
@@ -1711,12 +795,12 @@ function InventoryDashboardView({
   };
 
   const chartColors = useMemo(() => ({
-    grid: theme === 'dark' ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)",
-    text: theme === 'dark' ? "#9ca3af" : "#334155",
-    tooltipBg: theme === 'dark' ? "#1f2937" : "#ffffff",
-    tooltipText: theme === 'dark' ? "#f9fafb" : "#0f172a"
+    grid: theme === 'dark' ? "rgba(148, 163, 184, 0.14)" : "rgba(0,0,0,0.08)",
+    text: theme === 'dark' ? "#cbd5e1" : "#334155",
+    tooltipBg: theme === 'dark' ? "#0f172a" : "#ffffff",
+    tooltipText: theme === 'dark' ? "#f8fafc" : "#0f172a"
   }), [theme]);
-  const perPage = 80;
+  const [pageSize, setPageSize] = useState<number | 'all'>(80);
 
   const transferableMap = filteredData?.inventory?.transferableMap || {};
 
@@ -1876,8 +960,12 @@ function InventoryDashboardView({
     });
   }, [filteredData?.filtered, viewMode]);
 
-  const slice = predictions.slice(page * perPage, (page + 1) * perPage);
-  const totalPages = Math.ceil(predictions.length / perPage);
+  const perPage = pageSize === 'all' ? (predictions.length || 1) : pageSize;
+  const slice = useMemo(() => {
+    if (pageSize === 'all') return predictions;
+    return predictions.slice(page * pageSize, (page + 1) * pageSize);
+  }, [predictions, page, pageSize]);
+  const totalPages = pageSize === 'all' ? 1 : Math.max(1, Math.ceil(predictions.length / pageSize));
 
   const maxTotalMov = useMemo(() => {
     if (predictions.length === 0) return 1;
@@ -1912,10 +1000,14 @@ function InventoryDashboardView({
   const setViewType = propSetViewType !== undefined ? propSetViewType : setLocalViewType;
   const [cartItems, setCartItems] = useState<Record<string, { item: any, qty: number, sourceFilial?: string, reason?: string }>>({});
   const [transferModalItem, setTransferModalItem] = useState<{ item: any, qty?: number } | null>(null);
-  const [transferSelection, setTransferSelection] = useState<{ item: any, qty: number, options: any[] } | null>(null);
+  const [transferSelection, setTransferSelection] = useState<{ item: any, qty: number, donorOptions: DonorBranchOption[] } | null>(null);
+  const [showPurchaseSweepModal, setShowPurchaseSweepModal] = useState(false);
   const [separationModal, setSeparationModal] = useState<{ isOpen: boolean, destBranch: string, email: string, phone: string } | null>(null);
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
   const [isSendingEmail, setIsSendingEmail] = useState(false);
+
+  // Reserva virtual do saldo na sessão (abate transferências pendentes no carrinho em tempo real)
+  const reservedBySourceMap = useMemo(() => computeReservedBySourceMap(cartItems), [cartItems]);
 
   // Formats WhatsApp message nicely for the destination manager
   const getWhatsAppMessage = (destBranch: string, items: any[]) => {
@@ -2225,46 +1317,54 @@ function InventoryDashboardView({
     }));
   };
 
-  const handleConfirmMultiTransfer = () => {
-    if (!transferSelection || selectedSources.length === 0) return;
-
+  const handleDecisionModalConfirm = (action: DecisionTransferAction) => {
+    if (!transferSelection) return;
     const item = transferSelection.item;
     const myFilial = item.filial.split(' - ')[0];
-    let reason = item.statusSignal === 'RUPTURA' ? 'Ruptura' : item.saldo <= 0 ? 'Estoque zerado' : 'Reposição Estratégica';
+    const baseReason = item.statusSignal === 'RUPTURA' ? 'Ruptura' : item.saldo <= 0 ? 'Estoque zerado' : 'Reposição Estratégica';
 
     setCartItems(prev => {
       const next = { ...prev };
-
-      // Calculate distribution
-      let remaining = transferSelection.qty;
-      selectedSources.forEach(sourceFilialName => {
-        if (remaining <= 0) return;
-        const opt = transferSelection.options.find(o => o.filial === sourceFilialName);
-        if (opt) {
-          const available = opt.saldo;
-          const taken = Math.min(remaining, available);
-          if (taken > 0) {
-            const cartKey = `${item.cod}-${item.filial}-${sourceFilialName.split(' - ')[0]}`;
-            next[cartKey] = {
-              item,
-              qty: taken,
-              sourceFilial: sourceFilialName,
-              reason: 'Redistribuição de Estoque'
-            };
-            remaining -= taken;
-          }
+      // Limpa entradas anteriores deste mesmo item+filial para evitar duplicidade ao re-otimizar
+      const baseKey = `${item.cod}-${item.filial}`;
+      delete next[baseKey];
+      Object.keys(next).forEach(k => {
+        if (k.startsWith(`${baseKey}-`)) {
+          delete next[k];
         }
       });
 
-      // If there is still remaining quantity, add to purchase
-      if (remaining > 0) {
-        const purchaseKey = `${item.cod}-${item.filial}-AUTO-PURCHASE`;
-        next[purchaseKey] = {
+      if (action.mode === 'purchase_all') {
+        next[baseKey] = {
           item,
-          qty: remaining,
+          qty: action.remainingPurchaseQty,
           sourceFilial: myFilial,
-          reason: 'Transferência insuficiente'
+          reason: baseReason,
         };
+      } else {
+        action.allocations.forEach((alloc) => {
+          if (alloc.qty > 0) {
+            const srcCode = alloc.sourceFilial.split(' - ')[0].trim();
+            const cartKey = `${baseKey}-${srcCode}`;
+            next[cartKey] = {
+              item,
+              qty: alloc.qty,
+              sourceFilial: alloc.sourceFilial,
+              reason: alloc.isSemGiro
+                ? 'Transferência - Sem Giro na Origem'
+                : 'Otimização Pré-Compra (Rede)',
+            };
+          }
+        });
+
+        if (action.mode === 'optimize' && action.remainingPurchaseQty > 0) {
+          next[`${baseKey}-AUTO-PURCHASE`] = {
+            item,
+            qty: action.remainingPurchaseQty,
+            sourceFilial: myFilial,
+            reason: 'Transferência insuficiente (Compra residual)',
+          };
+        }
       }
 
       return next;
@@ -2274,41 +1374,55 @@ function InventoryDashboardView({
   };
 
   const addToCart = (item: any, qty: number, sourceFilial?: string, forcePurchase: boolean = false, autoSplit: boolean = false) => {
+    const safeQty = Math.max(1, Math.round(qty || 1));
     const key = `${item.cod}-${item.filial}`;
     const myFilial = item.filial.split(' - ')[0];
-    let reason = item.statusSignal === 'RUPTURA' ? 'Ruptura' : item.saldo <= 0 ? 'Estoque zerado' : 'Reposição Estratégica';
+    const reason = item.statusSignal === 'RUPTURA' ? 'Ruptura' : item.saldo <= 0 ? 'Estoque zerado' : 'Reposição Estratégica';
 
     if (forcePurchase) {
       sourceFilial = myFilial;
     }
 
-    // Lógica para divisão automática entre transferência e compra (Direcionados para Transferência)
+    // Lógica para divisão automática entre transferência e compra respeitando SP/MG + reserva virtual + proteção da doadora
     if (autoSplit && !sourceFilial) {
-      let remainingNeed = qty;
+      const donorOptions = getDonorOptionsForItem(
+        item,
+        data?.inventoryRecords || [],
+        reservedBySourceMap,
+        filterAno,
+        true
+      );
+      let plan = buildOptimalSplitPlan(item, safeQty, donorOptions, {
+        sameRegionOnly: true,
+        respectDonorSafety: true,
+      });
+      if (plan.totalTransferQty === 0) {
+        plan = buildOptimalSplitPlan(item, safeQty, donorOptions, {
+          sameRegionOnly: false,
+          respectDonorSafety: true,
+        });
+      }
+
       const newItems: Record<string, any> = {};
-
-      const sources = (transferableMap[item.cod] || [])
-        .map(o => ({
-          ...o,
-          surplusAvailable: Math.max(0, Math.floor(o.saldo - (o.total_mov / 12) * 2.5))
-        }))
-        .filter(o => o.filial !== myFilial && o.surplusAvailable > 0)
-        .sort((a, b) => b.surplusAvailable - a.surplusAvailable);
-
-      sources.forEach(source => {
-        if (remainingNeed <= 0) return;
-        const take = Math.min(remainingNeed, source.surplusAvailable);
-        const cartKey = `${item.cod}-${item.filial}-${source.filial}`;
-        newItems[cartKey] = { item, qty: take, sourceFilial: source.filial, reason: 'Redistribuição de Estoque' };
-        remainingNeed -= take;
+      plan.allocations.forEach((alloc) => {
+        const srcCode = alloc.donor.filial.split(' - ')[0].trim();
+        const cartKey = `${item.cod}-${item.filial}-${srcCode}`;
+        newItems[cartKey] = {
+          item,
+          qty: alloc.qty,
+          sourceFilial: alloc.donor.filial,
+          reason: alloc.donor.isSemGiro
+            ? 'Transferência - Sem Giro na Origem'
+            : 'Redistribuição de Estoque',
+        };
       });
 
-      if (remainingNeed > 0) {
+      if (plan.remainingPurchaseQty > 0) {
         newItems[`${item.cod}-${item.filial}-AUTO-PURCHASE`] = {
           item,
-          qty: remainingNeed,
+          qty: plan.remainingPurchaseQty,
           sourceFilial: myFilial,
-          reason: qty > remainingNeed ? 'Transferência insuficiente' : reason
+          reason: plan.totalTransferQty > 0 ? 'Transferência insuficiente (Compra residual)' : reason,
         };
       }
 
@@ -2317,43 +1431,60 @@ function InventoryDashboardView({
       return;
     }
     
-    // If it's a potential transfer item and no source filial is provided yet, check for options
+    // Antes de adicionar compra, verifica se há estoque disponível na rede (descontando reserva virtual)
     if (!sourceFilial) {
-      const options = (transferableMap[item.cod] || [])
-        .filter((opt: any) => opt.filial !== myFilial && opt.saldo > 0)
-        .sort((a: any, b: any) => {
-          if (a.total_mov === 0 && b.total_mov !== 0) return -1;
-          if (b.total_mov === 0 && a.total_mov !== 0) return 1;
-          return b.saldo - a.saldo; 
-        });
+      const donorOptions = getDonorOptionsForItem(
+        item,
+        data?.inventoryRecords || [],
+        reservedBySourceMap,
+        filterAno,
+        true
+      );
 
-      if (options.length > 0) {
-        setTransferSelection({ item, qty, options });
+      if (donorOptions.length > 0) {
+        setTransferSelection({ item, qty: safeQty, donorOptions });
         return;
       }
     }
 
-    // Split logic: If qty > sourceSaldo, the difference goes to a separate purchase entry
-    const chosenSourceData = sourceFilial && sourceFilial !== myFilial 
-      ? (transferableMap[item.cod] || []).find((opt: any) => opt.filial === sourceFilial)
+    // Split logic usando saldo líquido da sessão se origem foi escolhida explicitamente
+    const donorMatch = sourceFilial && getBranchId(sourceFilial) !== getBranchId(item.filial)
+      ? getDonorOptionsForItem(item, data?.inventoryRecords || [], reservedBySourceMap, filterAno, false)
+          .find((d) => getBranchId(d.filial) === getBranchId(sourceFilial) || d.filialCode === sourceFilial)
       : null;
 
-    const availableToTransfer = chosenSourceData ? chosenSourceData.saldo : 0;
+    const availableToTransfer = donorMatch ? donorMatch.netSaldo : 0;
     
-    if (chosenSourceData && qty > availableToTransfer) {
+    if (donorMatch && safeQty > availableToTransfer && availableToTransfer > 0) {
       const transferQty = availableToTransfer;
-      const purchaseQty = qty - availableToTransfer;
+      const purchaseQty = safeQty - availableToTransfer;
 
-      // Add both parts in one go
       setCartItems(prev => ({
         ...prev,
-        [key]: { item, qty: transferQty, sourceFilial, reason: 'Redistribuição Parcial' },
-        [`${key}-AUTO-PURCHASE`]: { item, qty: purchaseQty, sourceFilial: myFilial, reason: 'Transferência insuficiente' }
+        [key]: {
+          item,
+          qty: transferQty,
+          sourceFilial: donorMatch.filial,
+          reason: donorMatch.isSemGiro ? 'Transferência Parcial - Sem Giro' : 'Redistribuição Parcial',
+        },
+        [`${key}-AUTO-PURCHASE`]: {
+          item,
+          qty: purchaseQty,
+          sourceFilial: myFilial,
+          reason: 'Transferência insuficiente (Compra residual)',
+        }
       }));
     } else {
       setCartItems(prev => ({
         ...prev,
-        [key]: { item, qty, sourceFilial, reason: sourceFilial && sourceFilial !== myFilial ? 'Redistribuição de Estoque' : reason }
+        [key]: {
+          item,
+          qty: safeQty,
+          sourceFilial: donorMatch ? donorMatch.filial : sourceFilial,
+          reason: donorMatch
+            ? (donorMatch.isSemGiro ? 'Transferência - Sem Giro na Origem' : 'Redistribuição de Estoque')
+            : (sourceFilial && getBranchId(sourceFilial) !== getBranchId(item.filial) ? 'Redistribuição de Estoque' : reason)
+        }
       }));
     }
     
@@ -2409,6 +1540,7 @@ function InventoryDashboardView({
 
   const processAllTransfers = () => {
     const newCart = { ...cartItems };
+    const runningReserved = { ...computeReservedBySourceMap(newCart) };
     let transferCount = 0;
     let purchaseCount = 0;
     
@@ -2419,59 +1551,55 @@ function InventoryDashboardView({
       const myFilialCode = r.filial.split(' - ')[0];
       
       if (r.transferDirection === 'SAIDA') {
-        // Current filial is the source (Outputting surplus)
-        const key = `${r.cod}-${r.filial}-OUT`;
-        if (!newCart[key]) {
-          // In SAIDA mode, filial destination is r.transferIdealFilial
-          // But our cart structure uses [itemKey]: { item, qty, sourceFilial }
-          // item is the DESTINATION record (because cart items are usually needs)
-          // find the destination record in data.inventoryRecords
-          const destRecord = data.inventoryRecords.find((ir: any) => ir.cod === r.cod && ir.filial.startsWith(r.transferIdealFilial)) || r;
-          
-          newCart[`${r.cod}-${destRecord.filial}`] = { 
+        const srcKey = getReservationKey(r.cod, r.filial);
+        const netAvail = Math.max(0, Number(r.saldo || 0) - (runningReserved[srcKey] || 0));
+        const safeQty = Math.min(desiredQty, netAvail);
+        if (safeQty <= 0) return;
+
+        const destRecord = data.inventoryRecords.find((ir: any) => ir.cod === r.cod && ir.filial.startsWith(r.transferIdealFilial)) || r;
+        const cartKey = `${r.cod}-${destRecord.filial}-${myFilialCode}`;
+        if (!newCart[cartKey]) {
+          newCart[cartKey] = { 
             item: destRecord, 
-            qty: desiredQty, 
-            sourceFilial: myFilialCode 
+            qty: safeQty, 
+            sourceFilial: r.filial,
+            reason: r.total_mov === 0 ? 'Transferência - Sem Giro na Origem' : 'Redistribuição de Estoque'
           };
+          runningReserved[srcKey] = (runningReserved[srcKey] || 0) + safeQty;
           transferCount++;
         }
       } else {
-        // ENTRADA: Current filial has a need. We need to find sources.
-        let remainingNeed = desiredQty;
-        
-        // Use transferables (refined with surplus rule)
-        const sources = (transferableMap[r.cod] || [])
-          .map(o => ({
-            ...o,
-            surplusAvailable: Math.max(0, Math.floor(o.saldo - (o.total_mov / 12) * 2.5))
-          }))
-          .filter(o => o.filial !== myFilialCode && o.surplusAvailable > 0)
-          .sort((a, b) => b.surplusAvailable - a.surplusAvailable);
+        // ENTRADA: Prioriza mesma região (SP x MG), depois Sem Giro, respeitando reserva virtual incremental
+        const donors = getDonorOptionsForItem(r, data.inventoryRecords || [], runningReserved, filterAno, true);
+        let plan = buildOptimalSplitPlan(r, desiredQty, donors, { sameRegionOnly: true, respectDonorSafety: true });
+        if (plan.totalTransferQty === 0) {
+          plan = buildOptimalSplitPlan(r, desiredQty, donors, { sameRegionOnly: false, respectDonorSafety: true });
+        }
 
-        sources.forEach(source => {
-          if (remainingNeed <= 0) return;
-          const take = Math.min(remainingNeed, source.surplusAvailable);
-          
-          const cartKey = `${r.cod}-${r.filial}-${source.filial}`;
+        plan.allocations.forEach((alloc) => {
+          const srcCode = alloc.donor.filial.split(' - ')[0].trim();
+          const cartKey = `${r.cod}-${r.filial}-${srcCode}`;
           if (!newCart[cartKey]) {
             newCart[cartKey] = {
               item: r,
-              qty: take,
-              sourceFilial: source.filial
+              qty: alloc.qty,
+              sourceFilial: alloc.donor.filial,
+              reason: alloc.donor.isSemGiro ? 'Transferência - Sem Giro na Origem' : 'Redistribuição de Estoque'
             };
-            remainingNeed -= take;
+            const rKey = getReservationKey(r.cod, alloc.donor.filial);
+            runningReserved[rKey] = (runningReserved[rKey] || 0) + alloc.qty;
             transferCount++;
           }
         });
 
-        // Remaining need goes to purchase
-        if (remainingNeed > 0) {
+        if (plan.remainingPurchaseQty > 0) {
           const purchaseKey = `${r.cod}-${r.filial}-AUTO-PURCHASE`;
           if (!newCart[purchaseKey]) {
             newCart[purchaseKey] = {
               item: r,
-              qty: remainingNeed,
-              sourceFilial: myFilialCode // Marked as local purchase
+              qty: plan.remainingPurchaseQty,
+              sourceFilial: myFilialCode,
+              reason: plan.totalTransferQty > 0 ? 'Transferência insuficiente (Compra residual)' : 'Reposição Estratégica'
             };
             purchaseCount++;
           }
@@ -2480,7 +1608,7 @@ function InventoryDashboardView({
     });
 
     setCartItems(newCart);
-    alert(`Processamento concluído: ${transferCount} transferências e ${purchaseCount} compras automáticas geradas.`);
+    alert(`Processamento concluído: ${transferCount} transferências e ${purchaseCount} compras automáticas geradas (prioridade SP × MG e reserva virtual aplicados).`);
   };
 
   const { purchaseItems, transferItems } = useMemo(() => {
@@ -2524,12 +1652,21 @@ function InventoryDashboardView({
 
       const realSourceSaldo = value.item.sourceSaldo ?? srcRecord?.saldo ?? 0;
       const realDestSaldo = destRecord?.saldo ?? value.item.saldo ?? 0;
+      const isSourceSemGiro = srcRecord ? Number(srcRecord.total_mov || 0) === 0 : Boolean(value.reason?.toLowerCase().includes('sem giro'));
+      const sourceRegion = getBranchRegion(chosenSource);
+      const destRegion = getBranchRegion(value.item.filial);
+      const unitCost = getUnitCost(value.item) || getUnitCost(srcRecord);
 
       return { 
         ...value.item, 
         saldo: realDestSaldo,
         sourceFilial: chosenSource,
         sourceSaldo: realSourceSaldo,
+        isSourceSemGiro,
+        sourceRegion,
+        destRegion,
+        sameRegionTransfer: isSameRegion(chosenSource, value.item.filial),
+        estimatedSavings: value.qty * unitCost,
         desiredQty: value.qty,
         originReason: value.reason,
         cartKey: key
@@ -2537,7 +1674,77 @@ function InventoryDashboardView({
     }).sort((a: any, b: any) => (a.desc || '').localeCompare(b.desc || '', 'pt-BR', { sensitivity: 'base' }));
     
     return { purchaseItems: pItems, transferItems: tItems };
-  }, [cartItems, transferableMap]);
+  }, [cartItems, transferableMap, data?.inventoryRecords]);
+
+  // Economia gerada e indicadores financeiros do carrinho (Transferência vs Compra)
+  const cartEconomics = useMemo(() => {
+    const transferUnits = transferItems.reduce((acc, t: any) => acc + Number(t.desiredQty || 0), 0);
+    const transferSavings = transferItems.reduce((acc, t: any) => acc + Number(t.estimatedSavings || 0), 0);
+    const semGiroUnits = transferItems.reduce((acc, t: any) => acc + (t.isSourceSemGiro ? Number(t.desiredQty || 0) : 0), 0);
+    const semGiroSavings = transferItems.reduce((acc, t: any) => acc + (t.isSourceSemGiro ? Number(t.estimatedSavings || 0) : 0), 0);
+    const purchaseUnits = purchaseItems.reduce((acc, p: any) => acc + Number(p.desiredQty || 0), 0);
+    const purchaseCost = purchaseItems.reduce((acc, p: any) => acc + Number(p.desiredQty || 0) * getUnitCost(p), 0);
+
+    return {
+      transferUnits,
+      transferSavings,
+      semGiroUnits,
+      semGiroSavings,
+      purchaseUnits,
+      purchaseCost,
+    };
+  }, [transferItems, purchaseItems]);
+
+  // Varredura automática pré-fechamento no carrinho de compras (mesma região SP x MG primeiro)
+  const purchaseSweepSameRegion = useMemo(
+    () => analyzePurchaseCartSweep(purchaseItems, data?.inventoryRecords || [], cartItems, filterAno, false),
+    [purchaseItems, data?.inventoryRecords, cartItems, filterAno]
+  );
+
+  const purchaseSweepAllRegions = useMemo(
+    () => analyzePurchaseCartSweep(purchaseItems, data?.inventoryRecords || [], cartItems, filterAno, true),
+    [purchaseItems, data?.inventoryRecords, cartItems, filterAno]
+  );
+
+  const handleApplyPurchaseSweep = (selectedCandidates: PurchaseSweepCandidate[]) => {
+    if (selectedCandidates.length === 0) return;
+
+    setCartItems((prev) => {
+      const next = { ...prev };
+      selectedCandidates.forEach((cand) => {
+        const item = cand.purchaseItem;
+        const myFilial = item.filial.split(' - ')[0];
+        // Remove a entrada de compra original
+        delete next[cand.cartKey];
+
+        // Adiciona as transferências otimizadas
+        cand.plan.allocations.forEach((alloc) => {
+          const srcCode = alloc.donor.filial.split(' - ')[0].trim();
+          const tKey = `${item.cod}-${item.filial}-${srcCode}`;
+          const existingQty = next[tKey]?.qty || 0;
+          next[tKey] = {
+            item,
+            qty: existingQty + alloc.qty,
+            sourceFilial: alloc.donor.filial,
+            reason: alloc.donor.isSemGiro
+              ? 'Transferência - Sem Giro na Origem'
+              : 'Convertido da Varredura Pré-Compra',
+          };
+        });
+
+        // Se restar diferença, mantém apenas a compra residual
+        if (cand.plan.remainingPurchaseQty > 0) {
+          next[`${item.cod}-${item.filial}-AUTO-PURCHASE`] = {
+            item,
+            qty: cand.plan.remainingPurchaseQty,
+            sourceFilial: myFilial,
+            reason: 'Transferência insuficiente (Compra residual)',
+          };
+        }
+      });
+      return next;
+    });
+  };
 
   // Group transfer items by destination filial
   const groupedTransfers = useMemo(() => {
@@ -2574,160 +1781,47 @@ function InventoryDashboardView({
 
   const actionFilteredData = slice;
 
+  const virtualScroll = useVirtualScroll({
+    count: actionFilteredData.length,
+    rowHeight: 52,
+    overscan: 8
+  });
+
+  const predictiveVirtualScroll = useVirtualScroll({
+    count: predictions.length,
+    rowHeight: 52,
+    overscan: 8
+  });
+
+  useEffect(() => {
+    virtualScroll.scrollToTop();
+  }, [page, pageSize, filters.search, filters.filial, filters.group, filters.fab, filters.criterio, filters.abc]);
+
+  useEffect(() => {
+    predictiveVirtualScroll.scrollToTop();
+  }, [filters.search, filters.filial, filters.group, filters.fab, filters.criterio, filters.abc]);
+
   return (
     <React.Fragment>
       <AnimatePresence>
         {transferSelection && (
-          <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/40 dark:bg-black/80 backdrop-blur-md">
-            <motion.div 
-              initial={{ opacity: 0, scale: 0.95, y: 20 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="bg-brand-container border border-brand-border w-full max-w-xl overflow-hidden rounded-[2.5rem] shadow-2xl flex flex-col premium-glass premium-shadow"
-            >
-              <div className="px-8 py-6 border-b border-brand-border bg-black/[0.02] dark:bg-black/20 flex justify-between items-center">
-                <div className="flex items-center gap-4">
-                  <div className="w-10 h-10 bg-brand-green/10 rounded-xl flex items-center justify-center border border-brand-green/20">
-                    <RefreshCcw className="w-5 h-5 text-brand-green" />
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-black text-brand-text-primary tracking-tight uppercase">Origem da Transferência</h3>
-                    <p className="text-[10px] text-brand-text-secondary font-black tracking-widest opacity-60 uppercase font-mono">#{transferSelection.item.cod} • SELECIONE AS FILIAIS</p>
-                  </div>
-                </div>
-                <button onClick={() => setTransferSelection(null)} className="p-2 hover:bg-black/5 dark:hover:bg-white/5 rounded-xl transition-colors">
-                  <X className="w-5 h-5 text-brand-text-secondary" />
-                </button>
-              </div>
-
-              <div className="p-8 space-y-4 max-h-[400px] overflow-y-auto custom-scrollbar">
-                <div className="p-4 rounded-2xl bg-brand-blue/5 border border-brand-blue/10 mb-2">
-                  <span className="text-[9px] font-black text-brand-blue uppercase tracking-widest opacity-80 block mb-1">Destino</span>
-                  <div className="text-[13px] font-black text-brand-text-primary">{transferSelection.item.filial}</div>
-                </div>
-
-                <div className="flex items-center justify-between mb-4">
-                  <div className="text-[10px] font-black text-brand-text-secondary uppercase tracking-[0.2em] opacity-40">Filiais Disponíveis (Selecione uma ou mais)</div>
-                </div>
-                
-                <div className="space-y-2">
-                  {transferSelection.options.map((opt, i) => {
-                    const isSelected = selectedSources.includes(opt.filial);
-                    return (
-                      <button
-                        key={i}
-                        type="button"
-                        onClick={() => {
-                          setSelectedSources(prev => 
-                            prev.includes(opt.filial) 
-                              ? prev.filter(f => f !== opt.filial) 
-                              : [...prev, opt.filial]
-                          );
-                        }}
-                        className={`w-full text-left p-4 rounded-2xl border transition-all flex items-center justify-between relative overflow-hidden ${
-                          isSelected 
-                            ? 'border-brand-green bg-brand-green/[0.04]' 
-                            : 'border-brand-border hover:border-brand-green/30 hover:bg-gray-50 dark:hover:bg-white/[0.02]'
-                        }`}
-                      >
-                        {opt.total_mov === 0 && (
-                          <div className="absolute top-0 right-0 px-3 py-1 bg-brand-green text-white text-[7px] font-black rounded-bl-lg tracking-widest uppercase">
-                            SEM MOVIMENTAÇÃO
-                          </div>
-                        )}
-                        <div className="flex items-center gap-3">
-                          <div className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors ${
-                            isSelected 
-                              ? 'border-brand-green bg-brand-green text-white' 
-                              : 'border-brand-border bg-transparent'
-                          }`}>
-                            {isSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
-                          </div>
-                          <div className="flex flex-col">
-                            <span className="text-[14px] font-black text-brand-text-primary uppercase tracking-tight">{opt.filial}</span>
-                            <div className="flex items-center gap-3 mt-1">
-                              <span className="text-[9px] font-black text-brand-text-secondary opacity-40 uppercase font-mono tracking-widest">Saldo: {opt.saldo.toLocaleString()}</span>
-                              <div className="w-1 h-1 rounded-full bg-brand-border" />
-                              <span className={`text-[9px] font-black uppercase font-mono tracking-widest ${opt.total_mov === 0 ? 'text-brand-green' : 'text-brand-text-secondary opacity-40'}`}>
-                                Mov 12M: {opt.total_mov.toLocaleString()}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                        <ArrowRight className="w-5 h-5 text-brand-text-secondary opacity-0 group-hover:opacity-100 group-hover:translate-x-1 transition-all" />
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {selectedSources.length > 0 && (
-                  <div className="p-5 rounded-2xl bg-zinc-50 dark:bg-black/20 border border-brand-border/60 space-y-3 mt-4">
-                    <span className="text-[9px] font-black text-brand-text-secondary uppercase tracking-[0.2em] opacity-40 block">Divisão de Transferência</span>
-                    <div className="space-y-2">
-                      {(() => {
-                        let remaining = transferSelection.qty;
-                        const itemsList: React.ReactNode[] = [];
-                        
-                        selectedSources.forEach(sourceName => {
-                          if (remaining <= 0) return;
-                          const o = transferSelection.options.find(opt => opt.filial === sourceName);
-                          if (o) {
-                            const taken = Math.min(remaining, o.saldo);
-                            if (taken > 0) {
-                              itemsList.push(
-                                <div key={sourceName} className="flex justify-between items-center text-xs font-bold text-brand-text-primary">
-                                  <span>{cleanFilialName(sourceName)}</span>
-                                  <span className="text-brand-blue font-black">{taken.toLocaleString()} <span className="text-[8px] text-brand-text-secondary opacity-70">{transferSelection.item.un}</span></span>
-                                </div>
-                              );
-                              remaining -= taken;
-                            }
-                          }
-                        });
-
-                        if (remaining > 0) {
-                          itemsList.push(
-                            <div key="purchase-part" className="flex justify-between items-center text-xs font-bold text-brand-red">
-                              <span>Requisitar Compra (Falta)</span>
-                              <span className="font-black">{remaining.toLocaleString()} <span className="text-[8px]">{transferSelection.item.un}</span></span>
-                            </div>
-                          );
-                        }
-
-                        return itemsList;
-                      })()}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div className="p-6 bg-black/[0.01] dark:bg-black/10 border-t border-brand-border flex justify-between items-center">
-                <button 
-                  onClick={() => setTransferSelection(null)}
-                  className="px-6 py-2.5 text-[10px] font-black text-brand-text-secondary hover:text-brand-text-primary uppercase tracking-widest transition-colors"
-                >
-                  CANCELAR
-                </button>
-                <div className="flex gap-2">
-                  {selectedSources.length === 0 ? (
-                    <button 
-                      onClick={() => addToCart(transferSelection.item, transferSelection.qty, undefined, true)}
-                      className="px-6 py-2.5 bg-brand-red/10 text-brand-red border border-brand-red/20 rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-brand-red hover:text-white transition-all shadow-sm"
-                    >
-                      COMPRAR TUDO
-                    </button>
-                  ) : (
-                    <button 
-                      onClick={handleConfirmMultiTransfer}
-                      className="px-6 py-2.5 bg-brand-green text-white rounded-xl text-[10px] font-black uppercase tracking-widest hover:brightness-110 active:scale-95 transition-all shadow-lg shadow-brand-green/20"
-                    >
-                      CONFIRMAR DIVISÃO ({selectedSources.length})
-                    </button>
-                  )}
-                </div>
-              </div>
-            </motion.div>
-          </div>
+          <PurchaseTransferDecisionModal
+            item={transferSelection.item}
+            requestedQty={transferSelection.qty}
+            donorOptions={transferSelection.donorOptions}
+            onClose={() => setTransferSelection(null)}
+            onConfirm={handleDecisionModalConfirm}
+          />
+        )}
+        {showPurchaseSweepModal && (
+          <PurchaseSweepModal
+            purchaseItems={purchaseItems}
+            inventoryRecords={data?.inventoryRecords || []}
+            cartItems={cartItems}
+            filterAno={filterAno}
+            onClose={() => setShowPurchaseSweepModal(false)}
+            onApplySweep={handleApplyPurchaseSweep}
+          />
         )}
       </AnimatePresence>
 
@@ -2820,7 +1914,7 @@ function InventoryDashboardView({
                   >
                     <div className="relative z-10 text-center">
                       <div className={`text-[12px] font-black tracking-tighter uppercase line-clamp-1 transition-all ${isSelected ? 'text-white' : 'text-brand-text-primary dark:text-brand-text-secondary dark:group-hover:text-white'}`}>
-                        {f.split(' - ')[0]}
+                        {cleanFilialName(f).toUpperCase()}
                       </div>
                     </div>
 
@@ -3257,9 +2351,25 @@ function InventoryDashboardView({
             ) : (
               /* Predictive Table */
               <div className="bg-brand-container/40 border border-brand-border/10 rounded-2xl overflow-hidden shadow-2xl relative premium-glass backdrop-blur-3xl">
-                <div className="overflow-x-auto max-h-[600px] hide-scrollbar">
+                <div className="px-6 py-3 border-b border-brand-border/10 flex items-center justify-between bg-brand-card/40">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-brand-purple/10 border border-brand-purple/20 text-brand-purple text-[10px] font-bold">
+                      <Zap className="w-3 h-3 text-brand-purple" />
+                      Virtualizado: {predictiveVirtualScroll.renderedCount} de {predictions.length.toLocaleString()} itens no DOM
+                    </span>
+                  </div>
+                  {predictiveVirtualScroll.scrollTop > 200 && (
+                    <button
+                      onClick={() => predictiveVirtualScroll.scrollToTop()}
+                      className="text-[9px] font-bold text-brand-text-secondary hover:text-brand-purple uppercase"
+                    >
+                      ↑ Topo
+                    </button>
+                  )}
+                </div>
+                <div ref={predictiveVirtualScroll.containerRef} className="overflow-auto max-h-[600px] custom-scrollbar relative">
                   <table className="w-full text-left text-xs border-separate border-spacing-0">
-                    <thead className="sticky top-0 bg-brand-card/90 backdrop-blur-3xl z-20">
+                    <thead className="sticky top-0 bg-brand-card/95 backdrop-blur-3xl z-20 shadow-xs">
                       <tr>
                         <th className="px-6 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Cód</th>
                         <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Descrição</th>
@@ -3288,7 +2398,13 @@ function InventoryDashboardView({
 </tr>
                     </thead>
                     <tbody className="divide-y divide-white/5">
-                      {predictions.slice(0, 100).map((r: any, idx: number) => {
+                      {predictiveVirtualScroll.topSpacerHeight > 0 && (
+                        <tr style={{ height: `${predictiveVirtualScroll.topSpacerHeight}px` }} aria-hidden="true" className="pointer-events-none select-none border-0">
+                          <td colSpan={filters.criterio === 'TRANSFERENCIA' ? 10 : 8} style={{ height: `${predictiveVirtualScroll.topSpacerHeight}px`, padding: 0, border: 0 }} />
+                        </tr>
+                      )}
+                      {predictions.slice(predictiveVirtualScroll.startIndex, predictiveVirtualScroll.endIndex).map((r: any, relativeIdx: number) => {
+                        const idx = predictiveVirtualScroll.startIndex + relativeIdx;
                         const transferInfo = getTransferFiliais(r);
                         return (
                           <tr key={`${r.cod}-${r.filial}-${idx}`} 
@@ -3441,6 +2557,11 @@ function InventoryDashboardView({
                           </td>
                         </tr>
                       )})}
+                      {predictiveVirtualScroll.bottomSpacerHeight > 0 && (
+                        <tr style={{ height: `${predictiveVirtualScroll.bottomSpacerHeight}px` }} aria-hidden="true" className="pointer-events-none select-none border-0">
+                          <td colSpan={filters.criterio === 'TRANSFERENCIA' ? 10 : 8} style={{ height: `${predictiveVirtualScroll.bottomSpacerHeight}px`, padding: 0, border: 0 }} />
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -3464,7 +2585,22 @@ function InventoryDashboardView({
                       <p className="text-[10px] text-brand-text-secondary font-black uppercase tracking-widest opacity-60">Sem estoque transferível na rede</p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {purchaseItems.length > 0 && (
+                      <button
+                        onClick={() => setShowPurchaseSweepModal(true)}
+                        className="flex items-center gap-2 px-3.5 py-2 bg-brand-green text-white hover:brightness-110 rounded-xl text-[9px] font-black uppercase tracking-widest transition-all shadow-md shadow-brand-green/20 cursor-pointer"
+                        title="Varre todos os itens do carrinho de compras em busca de sobras na rede"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        Verificar Sobras na Rede
+                        {purchaseSweepAllRegions.optimizableCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded-md bg-white/20 text-white font-mono">
+                            {purchaseSweepAllRegions.optimizableCount}
+                          </span>
+                        )}
+                      </button>
+                    )}
                     <button 
                       onClick={() => onExportExcel(purchaseItems, 'Compra')}
                       className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-blue/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-blue uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10"
@@ -3486,13 +2622,85 @@ function InventoryDashboardView({
                     {purchaseItems.length > 0 && (
                       <button 
                         onClick={clearCartByMode}
-                        className="flex items-center gap-2 px-3 py-2 bg-brand-red/5 hover:bg-brand-red/20 rounded-xl text-[9px] font-black text-brand-red uppercase tracking-widest transition-all border border-brand-red/20 ml-2"
+                        className="flex items-center gap-2 px-3 py-2 bg-brand-red/5 hover:bg-brand-red/20 rounded-xl text-[9px] font-black text-brand-red uppercase tracking-widest transition-all border border-brand-red/20 ml-1"
                       >
                         <Trash2 className="w-4 h-4" /> Limpar Todos
                       </button>
                     )}
                   </div>
                 </div>
+
+                {/* Resumo Financeiro + Banner de Varredura Pré-Compra */}
+                {(purchaseItems.length > 0 || transferItems.length > 0) && (
+                  <div className="mb-6 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="p-3.5 rounded-2xl bg-brand-red/[0.05] border border-brand-red/20">
+                        <div className="text-[8px] font-black uppercase tracking-widest text-brand-red font-mono">Volume em Compra</div>
+                        <div className="text-base font-black text-brand-text-primary dark:text-white font-mono mt-0.5 tabular-nums">
+                          {cartEconomics.purchaseCost > 0
+                            ? formatFullCurrency(cartEconomics.purchaseCost)
+                            : `${cartEconomics.purchaseUnits.toLocaleString('pt-BR')} un.`}
+                        </div>
+                        <div className="text-[9px] text-brand-text-secondary font-bold">
+                          {purchaseItems.length} {purchaseItems.length === 1 ? 'linha' : 'linhas'} • {cartEconomics.purchaseUnits.toLocaleString('pt-BR')} un.
+                        </div>
+                      </div>
+
+                      <div className="p-3.5 rounded-2xl bg-emerald-500/[0.08] border border-emerald-500/25">
+                        <div className="text-[8px] font-black uppercase tracking-widest text-emerald-600 dark:text-emerald-400 font-mono">Economia Já Gerada (Transf.)</div>
+                        <div className="text-base font-black text-emerald-600 dark:text-emerald-400 font-mono mt-0.5 tabular-nums">
+                          {cartEconomics.transferSavings > 0
+                            ? formatFullCurrency(cartEconomics.transferSavings)
+                            : `${cartEconomics.transferUnits.toLocaleString('pt-BR')} un.`}
+                        </div>
+                        <div className="text-[9px] text-brand-text-secondary font-bold">
+                          {cartEconomics.transferUnits.toLocaleString('pt-BR')} un. evitadas na compra
+                        </div>
+                      </div>
+
+                      <div className="p-3.5 rounded-2xl bg-amber-500/[0.08] border border-amber-500/25">
+                        <div className="text-[8px] font-black uppercase tracking-widest text-amber-600 dark:text-amber-400 font-mono">Sem Giro Resgatado</div>
+                        <div className="text-base font-black text-amber-600 dark:text-amber-400 font-mono mt-0.5 tabular-nums">
+                          {cartEconomics.semGiroUnits.toLocaleString('pt-BR')} un.
+                        </div>
+                        <div className="text-[9px] text-brand-text-secondary font-bold">
+                          {cartEconomics.semGiroSavings > 0
+                            ? `${formatFullCurrency(cartEconomics.semGiroSavings)} liberados`
+                            : 'Capital parado reaproveitado'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {purchaseSweepAllRegions.optimizableCount > 0 && (
+                      <div className="p-4 rounded-2xl bg-emerald-500/[0.09] border border-emerald-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-start gap-3">
+                          <div className="w-9 h-9 rounded-xl bg-brand-green/20 text-brand-green flex items-center justify-center shrink-0">
+                            <Sparkles className="w-4 h-4" />
+                          </div>
+                          <div>
+                            <div className="text-xs font-black text-brand-text-primary dark:text-white">
+                              {purchaseSweepSameRegion.optimizableCount > 0
+                                ? `${purchaseSweepSameRegion.optimizableCount} ${purchaseSweepSameRegion.optimizableCount === 1 ? 'item' : 'itens'} deste pedido têm sobra na mesma região (SP × MG)!`
+                                : `${purchaseSweepAllRegions.optimizableCount} ${purchaseSweepAllRegions.optimizableCount === 1 ? 'item' : 'itens'} deste pedido têm sobra disponível em outra região!`}
+                            </div>
+                            <p className="text-[10px] font-bold text-brand-text-secondary mt-0.5">
+                              {purchaseSweepSameRegion.optimizableCount > 0
+                                ? `Conversão potencial: ${purchaseSweepSameRegion.totalUnitsConvertible.toLocaleString('pt-BR')} un.${purchaseSweepSameRegion.totalPotentialSavings > 0 ? ` • Economia adicional de ${formatFullCurrency(purchaseSweepSameRegion.totalPotentialSavings)}` : ''}`
+                                : `Conversão potencial (rede geral): ${purchaseSweepAllRegions.totalUnitsConvertible.toLocaleString('pt-BR')} un.${purchaseSweepAllRegions.totalPotentialSavings > 0 ? ` • Economia adicional de ${formatFullCurrency(purchaseSweepAllRegions.totalPotentialSavings)}` : ''}`}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowPurchaseSweepModal(true)}
+                          className="px-4 py-2 rounded-xl bg-brand-green text-white text-[9px] font-black uppercase tracking-wider hover:brightness-110 active:scale-95 transition-all shadow-md shadow-brand-green/20 shrink-0 cursor-pointer"
+                        >
+                          Revisar & Converter em Lote
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="flex-1 overflow-auto max-h-[600px] space-y-6 pr-2 custom-scrollbar">
                   {Object.keys(groupedPurchases).length === 0 ? (
@@ -3669,6 +2877,43 @@ function InventoryDashboardView({
                   </div>
                 </div>
 
+                {/* Indicador de Economia Gerada (Custo Evitado) no Topo das Transferências */}
+                {transferItems.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-6">
+                    <div className="p-4 rounded-2xl bg-emerald-500/[0.08] border border-emerald-500/25">
+                      <div className="text-[8px] font-black uppercase tracking-widest text-emerald-600 dark:text-emerald-400 font-mono">Economia de Caixa (Custo Evitado)</div>
+                      <div className="text-lg font-black text-emerald-600 dark:text-emerald-400 font-mono mt-0.5 tabular-nums">
+                        {cartEconomics.transferSavings > 0
+                          ? formatFullCurrency(cartEconomics.transferSavings)
+                          : `${cartEconomics.transferUnits.toLocaleString('pt-BR')} un.`}
+                      </div>
+                      <div className="text-[9px] text-brand-text-secondary font-bold">
+                        {cartEconomics.transferUnits.toLocaleString('pt-BR')} un. supridas sem compra nova
+                      </div>
+                    </div>
+                    <div className="p-4 rounded-2xl bg-amber-500/[0.08] border border-amber-500/25">
+                      <div className="text-[8px] font-black uppercase tracking-widest text-amber-600 dark:text-amber-400 font-mono">Estoque Sem Giro Resgatado</div>
+                      <div className="text-lg font-black text-amber-600 dark:text-amber-400 font-mono mt-0.5 tabular-nums">
+                        {cartEconomics.semGiroUnits.toLocaleString('pt-BR')} un.
+                      </div>
+                      <div className="text-[9px] text-brand-text-secondary font-bold">
+                        {cartEconomics.semGiroSavings > 0
+                          ? `${formatFullCurrency(cartEconomics.semGiroSavings)} em itens parados`
+                          : 'Reaproveitamento de estoque parado'}
+                      </div>
+                    </div>
+                    <div className="p-4 rounded-2xl bg-brand-blue/[0.06] border border-brand-blue/20">
+                      <div className="text-[8px] font-black uppercase tracking-widest text-brand-blue font-mono">Reserva Virtual Ativa</div>
+                      <div className="text-lg font-black text-brand-blue font-mono mt-0.5 tabular-nums">
+                        {Object.keys(reservedBySourceMap).length} {Object.keys(reservedBySourceMap).length === 1 ? 'origem' : 'origens'}
+                      </div>
+                      <div className="text-[9px] text-brand-text-secondary font-bold">
+                        Saldos já abatidos nesta sessão
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex-1 overflow-auto max-h-[700px] space-y-6 pr-2 custom-scrollbar">
                   {Object.keys(groupedTransfers).length === 0 ? (
                     <div className="h-[400px] flex flex-col items-center justify-center p-10 text-center opacity-40">
@@ -3685,7 +2930,12 @@ function InventoryDashboardView({
                               <MapPin className="w-4 h-4 text-brand-green" />
                             </div>
                             <div>
-                              <h4 className="text-[12px] font-black text-brand-text-primary uppercase tracking-tight">Destino: {destBranch}</h4>
+                              <h4 className="text-[12px] font-black text-brand-text-primary uppercase tracking-tight flex items-center gap-2">
+                                <span>Destino: {destBranch}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-brand-blue/10 text-brand-blue text-[8px] font-black uppercase">
+                                  {getRegionLabel(getBranchRegion(destBranch))}
+                                </span>
+                              </h4>
                               <p className="text-[9px] text-brand-text-secondary font-bold opacity-60 uppercase">{items.length} itens prontos para separação</p>
                             </div>
                           </div>
@@ -3709,17 +2959,38 @@ function InventoryDashboardView({
                                 <tr key={`${r.cod}-${r.filial}-${idx}`} className="hover:bg-brand-hover/40 transition-colors group">
                                   <td className="px-4 py-3">
                                     <div className="text-[10px] font-black text-brand-text-primary uppercase group-hover:text-brand-blue transition-colors line-clamp-1 truncate max-w-[200px]">{r.desc}</div>
-                                    <div className="text-[8px] font-mono text-brand-text-secondary opacity-60">#{r.cod}</div>
+                                    <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                      <span className="text-[8px] font-mono text-brand-text-secondary opacity-60">#{r.cod}</span>
+                                      {r.isSourceSemGiro && (
+                                        <span className="px-1.5 py-0.2 rounded bg-brand-green text-white text-[7px] font-black uppercase">
+                                          SEM GIRO NA ORIGEM
+                                        </span>
+                                      )}
+                                      {r.estimatedSavings > 0 && (
+                                        <span className="text-[8px] font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                                          Econ. {formatFullCurrency(r.estimatedSavings)}
+                                        </span>
+                                      )}
+                                    </div>
                                   </td>
                                   <td className="px-4 py-3 text-center">
                                     <button 
                                       onClick={() => {
                                         const originalItem = cartItems[r.cartKey || `${r.cod}-${r.filial}`]?.item || r;
-                                        setTransferSelection({ item: originalItem, qty: r.desiredQty, options: transferableMap[r.cod] || [] });
+                                        const baseKey = `${originalItem.cod}-${originalItem.filial}`;
+                                        const otherCartEntries: typeof cartItems = {};
+                                        Object.entries(cartItems).forEach(([k, v]) => {
+                                          if (k !== baseKey && !k.startsWith(`${baseKey}-`)) {
+                                            otherCartEntries[k] = v;
+                                          }
+                                        });
+                                        const reservedOthers = computeReservedBySourceMap(otherCartEntries);
+                                        const donorOptions = getDonorOptionsForItem(originalItem, data?.inventoryRecords || [], reservedOthers, filterAno, true);
+                                        setTransferSelection({ item: originalItem, qty: r.desiredQty, donorOptions });
                                       }}
-                                      className="px-2 py-0.5 bg-brand-green/10 text-brand-green text-[8px] font-black rounded border border-brand-green/20 uppercase hover:bg-brand-green hover:text-white transition-all flex items-center gap-1 mx-auto"
+                                      className="px-2 py-0.5 bg-brand-green/10 text-brand-green text-[8px] font-black rounded border border-brand-green/20 uppercase hover:bg-brand-green hover:text-white transition-all flex items-center gap-1 mx-auto cursor-pointer"
                                     >
-                                      {r.sourceFilial} <Search className="w-2.5 h-2.5" />
+                                      {cleanFilialName(r.sourceFilial)} ({getRegionLabel(r.sourceRegion)}) <Search className="w-2.5 h-2.5" />
                                     </button>
                                   </td>
                                   <td className="px-4 py-3 text-center font-mono font-black text-[11px] text-brand-text-primary dark:text-white">
@@ -4269,11 +3540,12 @@ function InventoryDashboardView({
                             <button 
                               className="flex-1 bg-brand-blue text-white h-10 rounded-2xl text-[10px] font-black uppercase tracking-widest hover:brightness-110 active:scale-95 transition-all flex items-center justify-center gap-2 shadow-lg shadow-brand-blue/20"
                               onClick={() => {
-                                if (filters.criterio === 'TRANSFERENCIA') {
-                                  addToCart(r, desiredQtys[`${r.cod}-${r.filial}`] ?? r.recommendedTransferQty, r.transferIdealFilial);
-                                } else {
-                                  addToCart(r, desiredQtys[`${r.cod}-${r.filial}`] ?? r.suggestedPurchase, undefined, true);
-                                }
+                                  if (filters.criterio === 'TRANSFERENCIA') {
+                                    addToCart(r, desiredQtys[`${r.cod}-${r.filial}`] ?? r.recommendedTransferQty, r.transferIdealFilial);
+                                  } else {
+                                    // Aciona alerta inteligente se houver sobra disponível na rede antes da compra
+                                    addToCart(r, desiredQtys[`${r.cod}-${r.filial}`] ?? r.suggestedPurchase, undefined, false);
+                                  }
                               }}
                             >
                               <ShoppingCart className="w-4 h-4" /> Adicionar
@@ -4285,52 +3557,135 @@ function InventoryDashboardView({
                   })}
                 </div>
               ) : (
-                <div className="overflow-x-auto p-4 bg-black/[0.02]">
-                  <table className="w-full text-left text-xs border-separate border-spacing-0">
-                      <thead>
+                <div className="p-4 bg-black/[0.02]">
+                  {/* Toolbar de Controle de Virtualização & Capacidade */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-3 px-2">
+                    <div className="flex items-center gap-2">
+                      <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-brand-blue/10 border border-brand-blue/20 text-brand-blue font-bold text-[10px]">
+                        <Zap className="w-3.5 h-3.5 text-brand-blue animate-pulse" />
+                        <span>DOM Virtualizado: <strong className="font-mono text-brand-text-primary">{virtualScroll.renderedCount}</strong> de <strong className="font-mono text-brand-text-primary">{actionFilteredData.length.toLocaleString()}</strong> linhas ativas no DOM</span>
+                      </div>
+                      <span className="text-[10px] text-brand-text-secondary opacity-60 hidden md:inline">
+                        (Apenas linhas visíveis no visor são renderizadas para fluidez máxima)
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 text-[10px]">
+                      <span className="text-brand-text-secondary font-black uppercase tracking-wider text-[9px]">Linhas:</span>
+                      <div className="inline-flex p-0.5 rounded-xl bg-brand-bg/60 dark:bg-black/40 border border-brand-border shadow-xs">
+                        {[50, 80, 200, 500].map(sz => (
+                          <button
+                            key={sz}
+                            onClick={() => {
+                              setPageSize(sz);
+                              setPage(0);
+                            }}
+                            className={`px-2.5 py-1 rounded-lg font-black text-[9px] uppercase transition-all ${
+                              pageSize === sz 
+                                ? 'bg-brand-blue text-white shadow-xs' 
+                                : 'text-brand-text-secondary hover:text-brand-text-primary'
+                            }`}
+                          >
+                            {sz}
+                          </button>
+                        ))}
+                        <button
+                          onClick={() => {
+                            setPageSize('all');
+                            setPage(0);
+                          }}
+                          className={`px-2.5 py-1 rounded-lg font-black text-[9px] uppercase transition-all flex items-center gap-1 ${
+                            pageSize === 'all' 
+                              ? 'bg-brand-purple text-white shadow-xs' 
+                              : 'text-brand-text-secondary hover:text-brand-purple'
+                          }`}
+                          title="Carregar todos os itens com rolagem virtualizada contínua"
+                        >
+                          <Sparkles className="w-3 h-3" /> Todas ({predictions.length.toLocaleString()})
+                        </button>
+                      </div>
+
+                      {virtualScroll.scrollTop > 200 && (
+                        <button
+                          onClick={() => virtualScroll.scrollToTop()}
+                          className="px-2.5 py-1 rounded-xl bg-brand-bg hover:bg-brand-hover border border-brand-border text-brand-text-secondary hover:text-brand-blue font-bold text-[9px] transition-all flex items-center gap-1 shadow-xs"
+                          title="Voltar ao início da tabela"
+                        >
+                          ↑ Topo
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div 
+                    ref={virtualScroll.containerRef}
+                    className="overflow-auto max-h-[640px] rounded-2xl border border-brand-border/30 shadow-inner bg-brand-card/40 dark:bg-black/20 custom-scrollbar relative"
+                  >
+                    <table className="w-full text-left text-xs border-separate border-spacing-0">
+                      <thead className="sticky top-0 z-20 bg-brand-card/95 dark:bg-brand-card/95 backdrop-blur-md shadow-xs">
                         <tr className="bg-black/5 dark:bg-white/5">
-                          <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Cód</th>
-                          <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Item / Descrição</th>
+                          <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Cód</th>
+                          <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Item / Descrição</th>
                           {filters.criterio === 'TRANSFERENCIA' ? (
                             <>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Filial Origem</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Saldo Origem</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Filial Destino</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Saldo Destino</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Qtd. Recomendada</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Qtd. Desejada</th>
-                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Status / Justificativa</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Filial Origem</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Saldo Origem</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Filial Destino</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Saldo Destino</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Qtd. Recomendada</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Qtd. Desejada</th>
+                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Status / Justificativa</th>
                             </>
                           ) : filters.criterio === 'COMPRA' ? (
                             <>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Filial</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Saldo</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Mvto 12M</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Méd. Mes</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Curva</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Status</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Qtd. Sugerida Compra</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Qtd. Desejada</th>
-                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Status / Justificativa</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Filial</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Saldo</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Mvto 12M</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Méd. Mes</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Curva</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Status</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Qtd. Sugerida Compra</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Qtd. Desejada</th>
+                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Status / Justificativa</th>
                             </>
                           ) : (
                             <>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Filial</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Saldo</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Mvto 12M</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Méd. Mes</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Curva</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Status</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Disponível Tranf.</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Qtd. Desejada</th>
-                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Onde Encontrar / Seleção</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Filial</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Saldo</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Mvto 12M</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Méd. Mes</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Curva</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Status</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Disponível Tranf.</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Qtd. Desejada</th>
+                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Onde Encontrar / Seleção</th>
                             </>
                           )}
-                          <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center whitespace-nowrap font-mono">Ação</th>
+                          <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center whitespace-nowrap font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Ação</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-brand-border">
-                        {actionFilteredData.map((r: any, idx: number) => {
+                        {virtualScroll.topSpacerHeight > 0 && (
+                          <tr 
+                            style={{ height: `${virtualScroll.topSpacerHeight}px` }} 
+                            aria-hidden="true" 
+                            className="pointer-events-none select-none border-0"
+                          >
+                            <td 
+                              colSpan={filters.criterio === 'TRANSFERENCIA' ? 10 : 12} 
+                              style={{ height: `${virtualScroll.topSpacerHeight}px`, padding: 0, border: 0 }} 
+                            />
+                          </tr>
+                        )}
+                        {actionFilteredData.length === 0 ? (
+                          <tr>
+                            <td colSpan={filters.criterio === 'TRANSFERENCIA' ? 10 : 12} className="px-6 py-12 text-center text-brand-text-secondary font-medium">
+                              Nenhum item localizado com os filtros selecionados.
+                            </td>
+                          </tr>
+                        ) : (
+                          actionFilteredData.slice(virtualScroll.startIndex, virtualScroll.endIndex).map((r: any, relativeIdx: number) => {
+                            const idx = virtualScroll.startIndex + relativeIdx;
                           const color = CRIT_COLORS[r.statusSignal] || '#cbd5e1';
                           
                           // Clean filial name
@@ -4535,7 +3890,8 @@ function InventoryDashboardView({
                                         if (filters.criterio === 'TRANSFERENCIA') {
                                           addToCart(r, desiredQtys[`${r.cod}-${r.filial}`] ?? r.recommendedTransferQty, r.transferIdealFilial);
                                         } else {
-                                          addToCart(r, desiredQtys[`${r.cod}-${r.filial}`] ?? r.suggestedPurchase, undefined, true);
+                                          // Aciona alerta inteligente se houver sobra disponível na rede antes da compra
+                                          addToCart(r, desiredQtys[`${r.cod}-${r.filial}`] ?? r.suggestedPurchase, undefined, false);
                                         }
                                       }}
                                       className="p-1.5 bg-brand-blue/10 text-brand-blue rounded border border-brand-blue/20 hover:bg-brand-blue hover:text-white transition-all"
@@ -4547,37 +3903,79 @@ function InventoryDashboardView({
                                 </td>
                             </tr>
                           );
-                        })}
+                        }))}
+                        {virtualScroll.bottomSpacerHeight > 0 && (
+                          <tr 
+                            style={{ height: `${virtualScroll.bottomSpacerHeight}px` }} 
+                            aria-hidden="true" 
+                            className="pointer-events-none select-none border-0"
+                          >
+                            <td 
+                              colSpan={filters.criterio === 'TRANSFERENCIA' ? 10 : 12} 
+                              style={{ height: `${virtualScroll.bottomSpacerHeight}px`, padding: 0, border: 0 }} 
+                            />
+                          </tr>
+                        )}
                       </tbody>
-                  </table>
+                    </table>
+                  </div>
                 </div>
               )}
 
-              <div className="p-6 border-t border-brand-border/30 dark:border-white/5 bg-black/[0.03] dark:bg-white/[0.02] backdrop-blur-3xl flex justify-between items-center">
-                <div className="text-[9px] text-brand-text-secondary font-black font-mono uppercase tracking-[0.1em]">
-                  PÁGINA {page + 1} DE {Math.max(1, totalPages)}
-                  <span className="mx-3 opacity-20">|</span> {filteredData.filtered.length.toLocaleString()} SKUs INDEXADOS
+              <div className="p-6 border-t border-brand-border/30 dark:border-white/5 bg-black/[0.03] dark:bg-white/[0.02] backdrop-blur-3xl flex flex-wrap justify-between items-center gap-4">
+                <div className="flex items-center gap-3">
+                  <div className="text-[9px] text-brand-text-secondary font-black font-mono uppercase tracking-[0.1em]">
+                    {pageSize === 'all' ? (
+                      <span className="flex items-center gap-1.5 text-brand-purple">
+                        <Sparkles className="w-3.5 h-3.5" />
+                        TODOS OS {predictions.length.toLocaleString()} SKUs EM ROLAGEM VIRTUALIZADA (SEM PAGINAÇÃO)
+                      </span>
+                    ) : (
+                      <>
+                        PÁGINA {page + 1} DE {Math.max(1, totalPages)}
+                        <span className="mx-3 opacity-20">|</span> {filteredData.filtered.length.toLocaleString()} SKUs INDEXADOS ({actionFilteredData.length} NESTA PÁGINA)
+                      </>
+                    )}
+                  </div>
                 </div>
-                <div className="flex gap-3">
-                  <button 
-                    disabled={page === 0}
-                    onClick={() => setPage(p => p - 1)}
-                    className="px-6 py-2.5 rounded-xl border border-brand-border/30 dark:border-white/10 hover:border-brand-blue hover:text-brand-blue transition-all uppercase font-black text-[9px] tracking-widest bg-black/[0.03] dark:bg-white/[0.04] group shadow-sm disabled:opacity-30 overflow-hidden relative"
-                  >
-                    <div className="relative z-10 flex items-center gap-2">
-                      <ChevronLeft className="w-3.5 h-3.5" /> ANTERIOR
-                    </div>
-                  </button>
-                  <button 
-                    disabled={page >= totalPages - 1}
-                    onClick={() => setPage(p => p + 1)}
-                    className="px-6 py-2.5 rounded-xl border border-brand-border/30 dark:border-white/10 hover:border-brand-blue hover:text-brand-blue transition-all uppercase font-black text-[9px] tracking-widest bg-black/[0.03] dark:bg-white/[0.04] group shadow-sm disabled:opacity-30 overflow-hidden relative"
-                  >
-                    <div className="relative z-10 flex items-center gap-2">
-                      PRÓXIMO <ChevronRight className="w-3.5 h-3.5" />
-                    </div>
-                  </button>
-                </div>
+
+                {pageSize === 'all' ? (
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => virtualScroll.scrollToTop()}
+                      className="px-5 py-2.5 rounded-xl border border-brand-border/30 hover:border-brand-blue hover:text-brand-blue transition-all uppercase font-black text-[9px] tracking-widest bg-black/[0.03] dark:bg-white/[0.04]"
+                    >
+                      Voltar ao Topo ↑
+                    </button>
+                    <button
+                      onClick={() => setPageSize(80)}
+                      className="px-5 py-2.5 rounded-xl border border-brand-border/30 hover:border-brand-purple hover:text-brand-purple transition-all uppercase font-black text-[9px] tracking-widest bg-black/[0.03] dark:bg-white/[0.04]"
+                    >
+                      Restaurar Paginação (80/pág)
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex gap-3">
+                    <button 
+                      disabled={page === 0}
+                      onClick={() => setPage(p => p - 1)}
+                      className="px-6 py-2.5 rounded-xl border border-brand-border/30 dark:border-white/10 hover:border-brand-blue hover:text-brand-blue transition-all uppercase font-black text-[9px] tracking-widest bg-black/[0.03] dark:bg-white/[0.04] group shadow-sm disabled:opacity-30 overflow-hidden relative"
+                    >
+                      <div className="relative z-10 flex items-center gap-2">
+                        <ChevronLeft className="w-3.5 h-3.5" /> ANTERIOR
+                      </div>
+                    </button>
+                    <button 
+                      disabled={page >= totalPages - 1}
+                      onClick={() => setPage(p => p + 1)}
+                      className="px-6 py-2.5 rounded-xl border border-brand-border/30 dark:border-white/10 hover:border-brand-blue hover:text-brand-blue transition-all uppercase font-black text-[9px] tracking-widest bg-black/[0.03] dark:bg-white/[0.04] group shadow-sm disabled:opacity-30 overflow-hidden relative"
+                    >
+                      <div className="relative z-10 flex items-center gap-2">
+                        PRÓXIMO <ChevronRight className="w-3.5 h-3.5" />
+                      </div>
+                    </button>
+                  </div>
+                )}
               </div>
           </>
         )}
@@ -4592,6 +3990,7 @@ function InventoryDashboardView({
             allBranches={allBranches}
             onClose={() => setTransferModalItem(null)}
             setCartItems={setCartItems}
+            cartItems={cartItems}
             onOpenTransfers={() => {
               setActiveModule('transfers');
               setViewModeInternal('transfers');
@@ -4761,893 +4160,6 @@ function InventoryDashboardView({
         )}
       </AnimatePresence>
     </React.Fragment>
-  );
-}
-
-function FinanceDashboardView({ 
-  data, 
-  filteredData, 
-  dashboardConfig,
-  onOpenPartner,
-  onOpenGroup,
-  selectedFiliais,
-  onToggleFilial,
-  onClearFilials,
-  filters,
-  setFilters,
-  theme
-}: { 
-  data: DashboardData, 
-  filteredData: any, 
-  dashboardConfig: any,
-  onOpenPartner: (p: string) => void,
-  onOpenGroup: (g: string) => void,
-  selectedFiliais: string[],
-  onToggleFilial: (f: string) => void,
-  onClearFilials: () => void,
-  filters: { group: string },
-  setFilters: { setGroup: (v: string) => void },
-  theme: 'light' | 'dark'
-}) {
-  const [activeTab, setActiveTab] = useState<'evolution' | 'distribution' | 'partners'>('evolution');
-  const chartColors = useMemo(() => ({
-    grid: theme === 'dark' ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)",
-    text: theme === 'dark' ? "#9ca3af" : "#334155",
-    tooltipBg: theme === 'dark' ? "#1f2937" : "#ffffff",
-    tooltipText: theme === 'dark' ? "#f9fafb" : "#0f172a"
-  }), [theme]);
-
-  const kpis = [
-    { 
-      label: `Total de ${dashboardConfig.actionLabel}`, 
-      value: formatCurrency(filteredData.kpis.total), 
-      sub: 'Período completo', 
-      icon: FileSpreadsheet, 
-      color: dashboardConfig.color, 
-      bar: dashboardConfig.barColor,
-      delta: filteredData.kpis.deltaTotal,
-      deltaSuffix: '% MoM'
-    },
-    { 
-      label: dashboardConfig.partnersLabel, 
-      value: filteredData.kpis.partners, 
-      sub: 'Parceiros ativos', 
-      icon: Users, 
-      color: 'text-brand-green', 
-      bar: 'bg-brand-green',
-      delta: filteredData.kpis.deltaPartners,
-      deltaSuffix: ' novos'
-    },
-    { 
-      label: 'Notas Fiscais', 
-      value: filteredData.kpis.nfs, 
-      sub: 'Notas Únicas', 
-      icon: ClipboardList, 
-      color: 'text-brand-yellow', 
-      bar: 'bg-brand-yellow',
-      delta: filteredData.kpis.deltaNFs,
-      deltaSuffix: ' canais'
-    },
-    { 
-      label: 'SKUs Únicos', 
-      value: filteredData.kpis.items.toLocaleString(), 
-      sub: 'Códigos de material distintos', 
-      icon: Package, 
-      color: 'text-brand-purple', 
-      bar: 'bg-brand-purple' 
-    },
-  ];
-
-  return (
-    <div className="space-y-8">
-      {/* KPIs */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {kpis.map((kpi, idx) => (
-          <motion.div 
-            initial={{ opacity: 0, y: 15 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: idx * 0.05 }}
-            key={kpi.label} 
-            className="bg-brand-card dark:bg-brand-card/30 border border-brand-border dark:border-white/5 rounded-[2rem] p-6 relative overflow-hidden group hover:border-brand-blue/40 transition-all shadow-soft"
-          >
-            <div className={`absolute left-0 top-0 w-1 h-full ${kpi.bar} opacity-60 dark:opacity-40 group-hover:opacity-100 transition-opacity`} />
-            <div className="flex justify-between items-start mb-4">
-              <span className={`text-[9px] font-black uppercase tracking-[0.3em] font-mono leading-none ${kpi.color} opacity-80 dark:opacity-70`}>{kpi.label}</span>
-              <div className={`p-2.5 rounded-lg ${kpi.bar}/10`}>
-                <kpi.icon className={`w-4 h-4 ${kpi.color}`} />
-              </div>
-            </div>
-            <div className="flex items-end gap-2.5">
-              <div className={`text-2xl font-black tracking-tighter leading-none ${kpi.color}`}>{kpi.value}</div>
-              {kpi.delta !== undefined && kpi.delta !== 0 && (
-                <div className={`flex items-center text-[9px] font-black mb-0.5 px-2 py-0.5 rounded border ${kpi.delta > 0 ? 'bg-brand-green/10 text-brand-green border-brand-green/20' : 'bg-brand-red/10 text-brand-red border-brand-red/20'}`}>
-                  {kpi.delta > 0 ? <ArrowUpRight className="w-3 h-3 mr-0.5" /> : <ArrowDownRight className="w-3 h-3 mr-0.5" />}
-                  {Math.abs(kpi.delta || 0).toFixed(idx === 0 ? 1 : 0)}{kpi.deltaSuffix}
-                </div>
-              )}
-            </div>
-            <div className="text-[8px] text-brand-text-secondary font-bold tracking-widest mt-3 uppercase opacity-50 dark:opacity-30 font-mono">{kpi.sub}</div>
-          </motion.div>
-        ))}
-      </div>
-
-      {/* Performance por Unidade - Fixed in all tabs */}
-      <div className="bg-brand-container/20 border-y border-brand-border/5 py-4 premium-shadow relative overflow-hidden">
-          <div className="absolute top-0 right-0 w-[400px] h-[400px] bg-brand-purple/5 blur-[100px] -mr-32 -mt-32 opacity-20 pointer-events-none" />
-          
-          <div className="max-w-7xl mx-auto px-4 mb-4 flex items-center justify-between gap-6 relative z-20">
-            <div className="flex items-center gap-4">
-              <h3 className="text-[9px] font-black uppercase tracking-[0.4em] text-brand-text-secondary font-mono flex items-center gap-2">
-                <div className="w-4 h-0.5 bg-brand-purple rounded-full" />
-                Performance por Unidade
-              </h3>
-            </div>
-          </div>
-          
-          <div className="w-full px-6 pb-4 relative z-20">
-            <div className="flex flex-wrap gap-2.5 justify-center max-w-full mx-auto">
-            {data.filiais.map((f: string, idx: number) => {
-              const isSelected = selectedFiliais.includes(f);
-              const active = selectedFiliais.length === 0 || isSelected;
-              
-              return (
-                <motion.div 
-                  whileHover={{ y: -4, scale: 1.05 }}
-                  whileTap={{ scale: 0.95 }}
-                  key={f} 
-                  initial={{ opacity: 0, scale: 0.9 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  transition={{ delay: idx * 0.01 }}
-                  onClick={() => onToggleFilial(f)}
-                  className={`px-6 py-4 rounded-xl border-2 transition-all cursor-pointer group flex items-center justify-center min-w-[140px] max-w-[200px] flex-1 min-h-[70px] relative overflow-hidden backdrop-blur-xl shadow-soft ${
-                    isSelected 
-                    ? 'bg-brand-purple shadow-[0_20px_40px_rgba(168,85,247,0.4)] border-brand-purple ring-2 ring-white/10' 
-                    : 'bg-brand-bg/40 dark:bg-white/5 border-brand-border dark:border-white/10 hover:border-brand-purple/50 hover:bg-brand-hover hover:shadow-md'
-                  } ${!active ? 'opacity-30 grayscale' : 'opacity-100'}`}
-                >
-                  <div className="relative z-10 text-center">
-                    <div className={`text-[12px] font-black tracking-tighter uppercase line-clamp-1 transition-all ${isSelected ? 'text-white' : 'text-brand-text-primary dark:text-brand-text-secondary dark:group-hover:text-white'}`}>
-                      {f.split(' - ')[0]}
-                    </div>
-                  </div>
-
-                  {isSelected && (
-                    <motion.div 
-                      layoutId="glow-bg"
-                      className="absolute inset-0 bg-gradient-to-tr from-white/20 via-transparent to-transparent pointer-events-none" 
-                    />
-                  )}
-                </motion.div>
-              );
-            })}
-            </div>
-          </div>
-        </div>
-
-      <div className="flex flex-wrap gap-2 mb-8 bg-brand-card dark:bg-brand-card/30 p-2 rounded-3xl border border-brand-border/40 dark:border-brand-border/20 w-fit shadow-sm">
-        {[
-          { id: 'evolution', label: 'Evolução Mensal', icon: BarChart3 },
-          { id: 'distribution', label: 'Top Categorias', icon: Box },
-          { id: 'partners', label: `Principais ${dashboardConfig.partnersLabel}`, icon: Users }
-        ].map((tab) => (
-          <button
-            key={tab.id}
-            onClick={() => setActiveTab(tab.id as any)}
-            className={`flex items-center gap-3 px-6 py-3 rounded-2xl text-[11px] font-black uppercase tracking-widest transition-all ${
-              activeTab === tab.id 
-              ? 'bg-brand-blue text-white shadow-lg shadow-brand-blue/20 translate-y-[-2px]' 
-              : 'bg-transparent text-brand-text-secondary hover:bg-brand-hover/60 hover:text-brand-text-primary'
-            }`}
-          >
-            <tab.icon className={`w-4 h-4 ${activeTab === tab.id ? 'text-white' : 'text-brand-text-secondary'}`} />
-            {tab.label}
-          </button>
-        ))}
-      </div>
-
-      <AnimatePresence mode="wait">
-        {activeTab === 'evolution' && (
-          <motion.div 
-            key="evolution"
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -20 }}
-            className="grid grid-cols-1 gap-8"
-          >
-            {/* Main Chart */}
-            <div className="bg-brand-card dark:bg-brand-container border border-brand-border dark:border-white/5 rounded-[3rem] p-6 lg:p-10 premium-shadow premium-glass relative overflow-hidden group">
-              <div className="absolute top-0 right-0 w-[400px] h-[400px] bg-brand-blue/5 blur-[100px] -mr-32 -mt-32 opacity-20 pointer-events-none" />
-              <div className="flex items-center justify-between mb-12 relative z-10">
-                <div className="space-y-1">
-                  <h3 className="text-[10px] font-black uppercase tracking-[0.4em] text-brand-text-secondary font-mono flex items-center gap-4">
-                    <div className="w-10 h-px bg-brand-blue/40" />
-                    Evolução Mensal
-                  </h3>
-                  <div className="text-[13px] font-black text-brand-text-primary tracking-tight">FLUXO DE {dashboardConfig.actionLabel.toUpperCase()}</div>
-                </div>
-                <div className="flex items-center gap-3">
-                  <div className="w-2.5 h-2.5 rounded-full bg-brand-blue animate-pulse glow-blue" />
-                  <span className="text-[9px] font-black text-brand-blue uppercase tracking-[0.2em] bg-brand-blue/10 px-4 py-2 rounded-xl border border-brand-blue/20">SINCRONIZAÇÃO EM TEMPO REAL</span>
-                </div>
-              </div>
-              <div className="h-[500px] w-full relative z-10">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={filteredData.monthly} margin={{ top: 20, right: 10, left: -20, bottom: 0 }}>
-                    <defs>
-                      <linearGradient id="buyingGradientFinance" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor={dashboardConfig.actionLabel === 'Vendas' ? '#38e2a0' : '#4f7cff'} stopOpacity={0.8}/>
-                        <stop offset="95%" stopColor={dashboardConfig.actionLabel === 'Vendas' ? '#38e2a0' : '#4f7cff'} stopOpacity={0.1}/>
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={chartColors.grid} />
-                    <XAxis 
-                      dataKey="name" 
-                      axisLine={false} 
-                      tickLine={false} 
-                      tick={{ fontSize: 10, fill: chartColors.text, fontWeight: 900, textTransform: 'uppercase' }} 
-                      dy={15}
-                    />
-                    <YAxis 
-                      axisLine={false} 
-                      tickLine={false} 
-                      tick={{ fontSize: 9, fill: chartColors.text, fontFamily: 'JetBrains Mono', fontWeight: 700 }}
-                      tickFormatter={(v) => `R$ ${v >= 1000 ? (v/1000).toFixed(0) + 'k' : v}`}
-                    />
-                    <Tooltip 
-                      cursor={{ fill: theme === 'dark' ? 'rgba(255, 255, 255, 0.03)' : 'rgba(0, 0, 0, 0.04)', radius: 12 }}
-                      contentStyle={{ 
-                        backgroundColor: chartColors.tooltipBg, 
-                        border: `1px solid ${theme === 'dark' ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.1)'}`, 
-                        borderRadius: '20px',
-                        boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.2)',
-                        backdropFilter: 'blur(12px)',
-                        padding: '16px',
-                        color: chartColors.tooltipText
-                      }}
-                      itemStyle={{ fontSize: '14px', color: chartColors.tooltipText, fontWeight: '900' }}
-                      labelStyle={{ color: chartColors.text, marginBottom: '10px', fontWeight: '900', fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.2em' }}
-                      formatter={(v: number) => [formatFullCurrency(v), 'Consolidado']}
-                    />
-                    <Bar 
-                      dataKey="value" 
-                      fill="url(#buyingGradientFinance)" 
-                      radius={[12, 12, 4, 4]} 
-                      barSize={48}
-                      animationDuration={2000}
-                      className="cursor-pointer hover:filter hover:brightness-125 transition-all"
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </div>
-          </motion.div>
-        )}
-
-        {activeTab === 'distribution' && (
-          <motion.div 
-            key="distribution"
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -20 }}
-            className="grid grid-cols-1 gap-8"
-          >
-            {/* Top Categories List View */}
-            <div className="bg-brand-card dark:bg-brand-container border border-brand-border dark:border-white/5 rounded-[3rem] p-6 lg:p-10 premium-shadow premium-glass relative overflow-hidden">
-              <div className="absolute top-0 right-0 w-[400px] h-[400px] bg-brand-purple/5 blur-[100px] -mr-32 -mt-32 opacity-20 pointer-events-none" />
-              
-              <div className="flex items-center justify-between mb-12 relative z-10">
-                <div className="space-y-1">
-                  <h3 className="text-[10px] font-black uppercase tracking-[0.3em] text-brand-text-secondary font-mono flex items-center gap-4">
-                    <div className="w-10 h-px bg-brand-purple/40" />
-                    DISTRIBUIÇÃO
-                  </h3>
-                  <div className="text-[13px] font-black text-brand-text-primary tracking-tight">TOP 15 CATEGORIAS</div>
-                </div>
-                <div className="p-4 bg-brand-purple/10 rounded-2xl border border-brand-purple/20 shadow-lg glow-purple">
-                  <Box className="w-6 h-6 text-brand-purple" />
-                </div>
-              </div>
-
-              <div className="relative z-10 overflow-hidden border border-brand-border dark:border-white/5 rounded-2xl bg-brand-bg/30 dark:bg-brand-card/20 backdrop-blur-sm shadow-sm">
-                 <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                       <thead>
-                          <tr className="bg-brand-bg/50 dark:bg-brand-card/40 border-b border-brand-border dark:border-white/5">
-                             <th className="px-6 py-5 text-[9px] font-black uppercase tracking-[0.2em] text-brand-text-secondary font-mono w-20">RANK</th>
-                             <th className="px-6 py-5 text-[9px] font-black uppercase tracking-[0.2em] text-brand-text-secondary font-mono uppercase truncate">NOME DA CATEGORIA ERP</th>
-                             <th className="px-6 py-5 text-[9px] font-black uppercase tracking-[0.2em] text-brand-text-secondary font-mono text-right whitespace-nowrap">VOLUME TOTAL</th>
-                             <th className="px-6 py-5 text-[9px] font-black uppercase tracking-[0.2em] text-brand-text-secondary font-mono text-center w-[250px]">REPRESENTatividade</th>
-                             <th className="px-6 py-5 text-[9px] font-black uppercase tracking-[0.2em] text-brand-text-secondary font-mono text-center w-24">AÇÃO</th>
-                          </tr>
-                       </thead>
-                       <tbody className="divide-y divide-brand-border opacity-95">
-                          {filteredData.top15Groups.map((group: any, idx: number) => {
-                             const max = filteredData.top15Groups[0].value;
-                             const ratio = (group.value / max) * 100;
-                             return (
-                               <motion.tr 
-                                 key={group.fullName}
-                                 initial={{ opacity: 0, x: -10 }}
-                                 animate={{ opacity: 1, x: 0 }}
-                                 transition={{ delay: idx * 0.03 }}
-                                 className="group hover:bg-brand-purple/[0.04] transition-all cursor-pointer"
-                                 onClick={() => onOpenGroup(group.fullName)}
-                               >
-                                  <td className="px-6 py-4">
-                                     <span className="inline-flex items-center justify-center w-8 h-8 text-[10px] font-black font-mono text-brand-text-primary dark:text-brand-text-secondary bg-gray-100 dark:bg-brand-bg/50 rounded-lg border border-brand-border shadow-sm group-hover:bg-brand-purple group-hover:text-white group-hover:border-brand-purple transition-all duration-300">
-                                       {String(idx + 1).padStart(2, '0')}
-                                     </span>
-                                  </td>
-                                  <td className="px-6 py-4">
-                                     <div className="flex flex-col">
-                                        <div className="text-[13px] font-black text-brand-text-primary group-hover:text-brand-purple transition-colors uppercase tracking-tight line-clamp-1">
-                                           {group.fullName}
-                                        </div>
-                                        <div className="text-[8px] font-black text-brand-text-secondary opacity-60 dark:opacity-40 uppercase tracking-widest mt-0.5 font-mono">
-                                           ESTRATÉGICO • ERP_GRP_{idx + 1}
-                                        </div>
-                                     </div>
-                                  </td>
-                                  <td className="px-6 py-4 text-right">
-                                     <span className="text-[16px] font-black text-brand-text-primary group-hover:text-brand-purple transition-colors font-mono tracking-tighter">
-                                        {formatCurrency(group.value)}
-                                     </span>
-                                  </td>
-                                  <td className="px-6 py-4">
-                                     <div className="flex items-center gap-4">
-                                        <div className="flex-1 h-1.5 bg-gray-100 dark:bg-black/40 rounded-full overflow-hidden p-0.5 shadow-inner border border-brand-border">
-                                           <motion.div 
-                                             initial={{ width: 0 }}
-                                             animate={{ width: `${ratio}%` }}
-                                             transition={{ duration: 1.5, ease: "easeOut" }}
-                                             className="h-full bg-gradient-to-r from-brand-purple/40 to-brand-purple rounded-full shadow-[0_0_8px_rgba(139,92,246,0.3)] group-hover:shadow-[0_0_12px_rgba(139,92,246,0.5)] transition-all"
-                                           />
-                                        </div>
-                                        <span className="text-[10px] font-black font-mono text-brand-purple w-10 text-right">{Math.round(ratio)}%</span>
-                                     </div>
-                                  </td>
-                                  <td className="px-6 py-4 text-center">
-                                     <button className="w-10 h-10 inline-flex items-center justify-center bg-brand-purple/10 text-brand-purple rounded-xl border border-brand-purple/20 group-hover:bg-brand-purple group-hover:text-white group-hover:border-brand-purple group-hover:shadow-lg group-hover:shadow-brand-purple/20 transition-all duration-300">
-                                        <ChevronRight className="w-5 h-5 group-hover:translate-x-0.5 transition-transform" />
-                                     </button>
-                                  </td>
-                               </motion.tr>
-                             );
-                          })}
-                       </tbody>
-                    </table>
-                 </div>
-              </div>
-            </div>
-          </motion.div>
-        )}
-
-        {activeTab === 'partners' && (
-          <motion.div 
-            key="partners"
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -20 }}
-            className="grid grid-cols-1 gap-8"
-          >
-            {/* Ranking / Concentration List View */}
-            <div className="bg-brand-card dark:bg-brand-container border border-brand-border dark:border-white/5 rounded-[3rem] p-6 lg:p-10 premium-shadow premium-glass relative overflow-hidden">
-              <div className="absolute top-0 right-0 w-[400px] h-[400px] bg-brand-green/5 blur-[100px] -mr-32 -mt-32 opacity-20 pointer-events-none" />
-              
-              <div className="flex items-center justify-between mb-12 relative z-10">
-                <div className="space-y-1">
-                  <h3 className="text-[10px] font-black uppercase tracking-[0.3em] text-brand-text-secondary font-mono flex items-center gap-4">
-                    <div className="w-10 h-px bg-brand-green/40" />
-                    RANKING E CONCENTRAÇÃO
-                  </h3>
-                  <div className="text-[13px] font-black text-brand-text-primary tracking-tight uppercase">PRINCIPAIS {dashboardConfig.partnersLabel}</div>
-                </div>
-                <div className="flex items-center gap-3 bg-brand-green/10 px-5 py-2.5 rounded-2xl border border-brand-green/20 shadow-lg glow-green">
-                  <Users className="w-4 h-4 text-brand-green" />
-                  <span className="text-[10px] font-black text-brand-green uppercase tracking-[0.2em]">{filteredData.topPartners.length} LÍDERES</span>
-                </div>
-              </div>
-
-              <div className="relative z-10 overflow-hidden border border-brand-border dark:border-white/5 rounded-2xl bg-brand-bg/30 dark:bg-brand-card/20 backdrop-blur-sm shadow-sm">
-                 <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                       <thead>
-                          <tr className="bg-brand-bg/50 dark:bg-brand-card/40 border-b border-brand-border dark:border-white/5">
-                             <th className="px-6 py-5 text-[9px] font-black uppercase tracking-[0.2em] text-brand-text-secondary font-mono w-20">RANK</th>
-                             <th className="px-6 py-5 text-[9px] font-black uppercase tracking-[0.2em] text-brand-text-secondary font-mono uppercase truncate">NOME DO {dashboardConfig.partnersLabel}</th>
-                             <th className="px-6 py-5 text-[9px] font-black uppercase tracking-[0.2em] text-brand-text-secondary font-mono text-right whitespace-nowrap">VOLUME TOTAL</th>
-                             <th className="px-6 py-5 text-[9px] font-black uppercase tracking-[0.2em] text-brand-text-secondary font-mono text-center w-[250px]">REPRESENTatividade</th>
-                             <th className="px-6 py-5 text-[9px] font-black uppercase tracking-[0.2em] text-brand-text-secondary font-mono text-center w-24">AÇÃO</th>
-                          </tr>
-                       </thead>
-                       <tbody className="divide-y divide-brand-border opacity-95">
-                          {filteredData.topPartners.map((partner: any, idx: number) => {
-                             const max = filteredData.topPartners[0].value;
-                             const ratio = (partner.value / max) * 100;
-                             return (
-                               <motion.tr 
-                                 key={partner.name}
-                                 initial={{ opacity: 0, x: -10 }}
-                                 animate={{ opacity: 1, x: 0 }}
-                                 transition={{ delay: idx * 0.03 }}
-                                 className="group hover:bg-brand-green/[0.04] transition-all cursor-pointer"
-                                 onClick={() => onOpenPartner(partner.name)}
-                               >
-                                  <td className="px-6 py-4">
-                                     <span className="inline-flex items-center justify-center w-8 h-8 text-[10px] font-black font-mono text-brand-text-primary dark:text-brand-text-secondary bg-gray-100 dark:bg-brand-bg/50 rounded-lg border border-brand-border shadow-sm group-hover:bg-brand-green group-hover:text-white group-hover:border-brand-green transition-all duration-300">
-                                       {String(idx + 1).padStart(2, '0')}
-                                     </span>
-                                  </td>
-                                  <td className="px-6 py-4">
-                                     <div className="flex flex-col">
-                                        <div className="text-[13px] font-black text-brand-text-primary group-hover:text-brand-green transition-colors uppercase tracking-tight line-clamp-1">
-                                           {partner.name}
-                                        </div>
-                                        <div className="text-[8px] font-black text-brand-text-secondary opacity-60 dark:opacity-40 uppercase tracking-widest mt-0.5">
-                                           ID: {(idx + 1000).toString(16).toUpperCase()} • PREPOSTO
-                                        </div>
-                                     </div>
-                                  </td>
-                                  <td className="px-6 py-4 text-right">
-                                     <span className="text-[16px] font-black text-brand-text-primary group-hover:text-brand-green transition-colors font-mono tracking-tighter">
-                                        {formatCurrency(partner.value)}
-                                     </span>
-                                  </td>
-                                  <td className="px-6 py-4">
-                                     <div className="flex items-center gap-4">
-                                        <div className="flex-1 h-1.5 bg-gray-100 dark:bg-black/40 rounded-full overflow-hidden p-0.5 shadow-inner border border-brand-border">
-                                           <motion.div 
-                                             initial={{ width: 0 }}
-                                             animate={{ width: `${ratio}%` }}
-                                             transition={{ duration: 1.5, ease: "easeOut" }}
-                                             className="h-full bg-gradient-to-r from-brand-green/40 to-brand-green rounded-full shadow-[0_0_8px_rgba(34,197,94,0.3)] group-hover:shadow-[0_0_12px_rgba(34,197,94,0.5)] transition-all"
-                                           />
-                                        </div>
-                                        <span className="text-[10px] font-black font-mono text-brand-green w-10 text-right">{Math.round(ratio)}%</span>
-                                     </div>
-                                  </td>
-                                  <td className="px-6 py-4 text-center">
-                                     <button className="w-10 h-10 inline-flex items-center justify-center bg-brand-green/10 text-brand-green rounded-xl border border-brand-green/20 group-hover:bg-brand-green group-hover:text-white group-hover:border-brand-green group-hover:shadow-lg group-hover:shadow-brand-green/20 transition-all duration-300">
-                                        <ChevronRight className="w-5 h-5 group-hover:translate-x-0.5 transition-transform" />
-                                     </button>
-                                  </td>
-                               </motion.tr>
-                             );
-                          })}
-                       </tbody>
-                    </table>
-                 </div>
-              </div>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-  );
-}
-
-function TransferModal({
-  item,
-  initialQty,
-  data,
-  allBranches,
-  onClose,
-  setCartItems,
-  onOpenTransfers
-}: {
-  item: any,
-  initialQty?: number,
-  data: DashboardData | null,
-  allBranches: { code: string, fullName: string }[],
-  onClose: () => void,
-  setCartItems: React.Dispatch<React.SetStateAction<Record<string, any>>>,
-  onOpenTransfers?: () => void
-}) {
-  const sourceCode = item.filial ? item.filial.split(' - ')[0].trim() : '';
-  const availableDestinations = useMemo(() => {
-    return allBranches.filter(b => b.code !== sourceCode);
-  }, [allBranches, sourceCode]);
-
-  const [globalQty, setGlobalQty] = useState<number>(() => {
-    if (initialQty && initialQty > 0) return initialQty;
-    return item.saldo > 0 ? item.saldo : 1;
-  });
-
-  const [destSelections, setDestSelections] = useState<Record<string, { selected: boolean, qty: number }>>(() => {
-    const initial: Record<string, { selected: boolean, qty: number }> = {};
-    const defaultQty = initialQty || (item.saldo > 0 ? item.saldo : 1);
-    availableDestinations.forEach((b, idx) => {
-      initial[b.code] = { selected: idx === 0, qty: idx === 0 ? defaultQty : 0 };
-    });
-    return initial;
-  });
-
-  const handleToggleBranch = (code: string) => {
-    setDestSelections(prev => {
-      const current = prev[code] || { selected: false, qty: 0 };
-      const nextSelected = !current.selected;
-      return {
-        ...prev,
-        [code]: {
-          selected: nextSelected,
-          qty: nextSelected ? (current.qty > 0 ? current.qty : globalQty) : 0
-        }
-      };
-    });
-  };
-
-  const handleBranchQtyChange = (code: string, newQty: number) => {
-    setDestSelections(prev => ({
-      ...prev,
-      [code]: {
-        selected: newQty > 0 ? true : (prev[code]?.selected || false),
-        qty: Math.max(0, newQty)
-      }
-    }));
-  };
-
-  const handleDistributeEqually = () => {
-    const selectedCodes = Object.entries(destSelections).filter(([_, v]) => (v as any).selected).map(([k]) => k);
-    if (selectedCodes.length === 0) return;
-    const share = Math.max(1, Math.floor(globalQty / selectedCodes.length));
-    setDestSelections(prev => {
-      const updated = { ...prev };
-      selectedCodes.forEach(code => {
-        updated[code] = { selected: true, qty: share };
-      });
-      return updated;
-    });
-  };
-
-  const totalAllocated = (Object.values(destSelections) as { selected: boolean, qty: number }[]).reduce((acc, v) => acc + (v.selected ? Number(v.qty || 0) : 0), 0);
-  const countSelected = Object.values(destSelections).filter((v: any) => v.selected && v.qty > 0).length;
-
-  const handleConfirmTransfer = () => {
-    if (countSelected === 0) {
-      alert("Selecione pelo menos uma filial de destino e defina a quantidade.");
-      return;
-    }
-
-    if (totalAllocated <= 0) {
-      alert("A quantidade total a transferir deve ser maior que zero.");
-      return;
-    }
-
-    const newEntries: Record<string, any> = {};
-    const successDetails: string[] = [];
-
-    Object.entries(destSelections).forEach(([code, dataBranch]: [string, any]) => {
-      if (dataBranch.selected && dataBranch.qty > 0) {
-        const branchObj = availableDestinations.find(b => b.code === code);
-        const destFullName = branchObj?.fullName || `${code} - NÚCLEO`;
-
-        const destRecord = (data?.inventoryRecords || []).find(
-          (ir: any) => ir.cod === item.cod && (
-            ir.filial.startsWith(code) || 
-            getBranchId(ir.filial) === getBranchId(code) || 
-            cleanFilialName(ir.filial) === cleanFilialName(destFullName)
-          )
-        ) || {
-          ...item,
-          filial: destFullName,
-          saldo: 0,
-          total_mov: 0
-        };
-
-        const cartKey = `${item.cod}-${destRecord.filial}-${sourceCode}`;
-        newEntries[cartKey] = {
-          item: {
-            ...destRecord,
-            sourceSaldo: item.saldo
-          },
-          qty: dataBranch.qty,
-          sourceFilial: item.filial,
-          reason: item.total_mov === 0 ? 'Transferência - Item Sem Movimentação' : 'Transferência entre Unidades'
-        };
-
-        successDetails.push(`${dataBranch.qty} ${item.un || 'UN'} → Núcleo ${code}`);
-      }
-    });
-
-    setCartItems(prev => ({
-      ...prev,
-      ...newEntries
-    }));
-
-    alert(`✅ Transferência adicionada com sucesso!\n\nItem: #${item.cod} - ${item.desc}\nOrigem: ${cleanFilialName(item.filial)}\n\nDestinos:\n• ${successDetails.join('\n• ')}\n\nOs itens foram adicionados à lista de transferências.`);
-    
-    onClose();
-  };
-
-  return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-in fade-in duration-200">
-      <motion.div
-        initial={{ opacity: 0, scale: 0.95, y: 20 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.95, y: 20 }}
-        className="bg-white dark:bg-[#121827] w-full max-w-3xl rounded-[2.5rem] border border-brand-border/40 dark:border-white/10 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
-      >
-        {/* Header */}
-        <div className="p-6 bg-brand-green/10 border-b border-brand-border/30 dark:border-white/10 flex justify-between items-start">
-          <div className="flex items-center gap-4">
-            <div className="w-12 h-12 bg-brand-green/20 rounded-2xl flex items-center justify-center border border-brand-green/30 shadow-inner">
-              <RefreshCcw className="w-6 h-6 text-brand-green" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2 mb-1">
-                <span className="px-2 py-0.5 bg-brand-green text-white text-[9px] font-black rounded uppercase tracking-wider">
-                  SOLICITAR TRANSFERÊNCIA
-                </span>
-                <span className="text-xs font-mono text-brand-text-secondary font-black">#{item.cod}</span>
-              </div>
-              <h3 className="text-lg font-black text-brand-text-primary dark:text-white uppercase tracking-tight line-clamp-1">
-                {item.desc}
-              </h3>
-              <p className="text-[10px] text-brand-text-secondary font-bold uppercase tracking-widest mt-0.5">
-                Origem do Produto: <span className="text-brand-green font-black">{cleanFilialName(item.filial)}</span>
-              </p>
-            </div>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-2 hover:bg-black/10 dark:hover:bg-white/10 rounded-xl transition-all text-brand-text-secondary"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        {/* Content Body */}
-        <div className="p-6 overflow-y-auto space-y-6 flex-1 custom-scrollbar">
-          {/* Origin Item Overview Banner */}
-          <div className="p-4 bg-brand-bg/60 dark:bg-black/40 rounded-2xl border border-brand-border/30 dark:border-white/5 grid grid-cols-2 sm:grid-cols-4 gap-4 text-center">
-            <div>
-              <span className="text-[8px] font-black text-brand-text-secondary uppercase tracking-widest opacity-60">Saldo na Origem</span>
-              <div className="text-lg font-black text-brand-text-primary dark:text-white mt-0.5">{item.saldo?.toLocaleString() || 0} {item.un || 'UN'}</div>
-            </div>
-            <div>
-              <span className="text-[8px] font-black text-brand-text-secondary uppercase tracking-widest opacity-60">Giro 12M Origem</span>
-              <div className="text-lg font-black text-brand-text-primary dark:text-white mt-0.5">{Math.round(item.total_mov || 0).toLocaleString()} {item.un || 'UN'}</div>
-            </div>
-            <div>
-              <span className="text-[8px] font-black text-brand-text-secondary uppercase tracking-widest opacity-60">Fabricante</span>
-              <div className="text-xs font-black text-brand-text-primary dark:text-white truncate mt-1">{item.fab || 'N/I'}</div>
-            </div>
-            <div>
-              <span className="text-[8px] font-black text-brand-text-secondary uppercase tracking-widest opacity-60">Movimentação</span>
-              <div className="mt-1">
-                {item.total_mov === 0 ? (
-                  <span className="px-2 py-0.5 bg-brand-green/20 text-brand-green text-[9px] font-black rounded border border-brand-green/30 uppercase tracking-widest">
-                    SEM MOVIMENTAÇÃO
-                  </span>
-                ) : (
-                  <span className="px-2 py-0.5 bg-brand-blue/20 text-brand-blue text-[9px] font-black rounded border border-brand-blue/30 uppercase tracking-widest">
-                    COM GIRO
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Preset Global Quantity Adjustment */}
-          <div className="bg-white dark:bg-black/20 p-5 rounded-2xl border border-brand-border/30 dark:border-white/5 space-y-3">
-            <div className="flex justify-between items-center">
-              <label className="text-[10px] font-black text-brand-text-secondary uppercase tracking-widest flex items-center gap-2">
-                <Package className="w-3.5 h-3.5 text-brand-green" /> 1. DIGITE OU AJUSTE A QUANTIDADE A TRANSFERIR
-              </label>
-              <span className="text-[9px] font-bold text-brand-text-secondary opacity-60">
-                Estoque disponível: {item.saldo} {item.un || 'UN'}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <div className="flex items-center border border-brand-border dark:border-white/10 rounded-2xl overflow-hidden bg-brand-bg/40 dark:bg-black/40">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = Math.max(1, globalQty - 1);
-                    setGlobalQty(next);
-                  }}
-                  className="px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/10 font-black text-brand-green text-sm transition-all"
-                >
-                  -
-                </button>
-                <input
-                  type="number"
-                  min={1}
-                  value={globalQty}
-                  onChange={(e) => setGlobalQty(Math.max(1, parseInt(e.target.value) || 1))}
-                  className="w-20 text-center font-black text-sm bg-transparent outline-none text-brand-text-primary dark:text-white"
-                />
-                <button
-                  type="button"
-                  onClick={() => setGlobalQty(globalQty + 1)}
-                  className="px-4 py-2.5 hover:bg-black/5 dark:hover:bg-white/10 font-black text-brand-green text-sm transition-all"
-                >
-                  +
-                </button>
-              </div>
-
-              {/* Quick Presets */}
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => setGlobalQty(1)}
-                  className="px-3 py-1.5 text-[9px] font-black rounded-xl bg-black/5 dark:bg-white/5 hover:bg-brand-green/20 hover:text-brand-green border border-brand-border/20 transition-all uppercase"
-                >
-                  1 UN
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGlobalQty(5)}
-                  className="px-3 py-1.5 text-[9px] font-black rounded-xl bg-black/5 dark:bg-white/5 hover:bg-brand-green/20 hover:text-brand-green border border-brand-border/20 transition-all uppercase"
-                >
-                  5 UN
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGlobalQty(10)}
-                  className="px-3 py-1.5 text-[9px] font-black rounded-xl bg-black/5 dark:bg-white/5 hover:bg-brand-green/20 hover:text-brand-green border border-brand-border/20 transition-all uppercase"
-                >
-                  10 UN
-                </button>
-                {item.saldo > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setGlobalQty(Math.max(1, Math.floor(item.saldo / 2)))}
-                      className="px-3 py-1.5 text-[9px] font-black rounded-xl bg-brand-green/10 text-brand-green border border-brand-green/20 hover:bg-brand-green hover:text-white transition-all uppercase"
-                    >
-                      50% ({Math.max(1, Math.floor(item.saldo / 2))})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setGlobalQty(item.saldo)}
-                      className="px-3 py-1.5 text-[9px] font-black rounded-xl bg-brand-green/10 text-brand-green border border-brand-green/20 hover:bg-brand-green hover:text-white transition-all uppercase"
-                    >
-                      Tudo ({item.saldo})
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Destination Filiais Selector */}
-          <div className="space-y-3">
-            <div className="flex justify-between items-center">
-              <label className="text-[10px] font-black text-brand-text-secondary uppercase tracking-widest flex items-center gap-2">
-                <MapPin className="w-3.5 h-3.5 text-brand-green" /> 2. ESCOLHA PARA QUAIS FILIAIS MANDAR
-              </label>
-              <button
-                type="button"
-                onClick={handleDistributeEqually}
-                className="text-[9px] font-black text-brand-green hover:underline uppercase tracking-wider flex items-center gap-1 cursor-pointer"
-              >
-                <RefreshCcw className="w-2.5 h-2.5" /> Dividir igualmente
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[280px] overflow-y-auto pr-1 custom-scrollbar">
-              {availableDestinations.map((b) => {
-                const destRecord = (data?.inventoryRecords || []).find(
-                  (ir: any) => ir.cod === item.cod && (
-                    ir.filial.startsWith(b.code) || 
-                    getBranchId(ir.filial) === getBranchId(b.code) || 
-                    cleanFilialName(ir.filial) === cleanFilialName(b.fullName)
-                  )
-                );
-                const destSaldo = destRecord?.saldo || 0;
-                const destMov = destRecord?.total_mov || 0;
-                const isSelected = destSelections[b.code]?.selected || false;
-                const currentBranchQty = destSelections[b.code]?.qty || 0;
-
-                return (
-                  <div
-                    key={b.code}
-                    onClick={() => handleToggleBranch(b.code)}
-                    className={`p-4 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between gap-3 ${
-                      isSelected
-                        ? 'bg-brand-green/10 border-brand-green shadow-md dark:shadow-brand-green/5'
-                        : 'bg-brand-bg/40 dark:bg-black/30 border-brand-border/30 dark:border-white/5 hover:border-brand-green/40'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between">
-                      <div className="flex items-center gap-3">
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => {}}
-                          className="w-4 h-4 rounded text-brand-green focus:ring-brand-green accent-brand-green cursor-pointer"
-                        />
-                        <div>
-                          <div className="text-[11px] font-black text-brand-text-primary dark:text-white uppercase leading-tight">
-                            Núcleo {b.code} - {cleanFilialName(b.fullName)}
-                          </div>
-                          <div className="flex items-center gap-2 mt-1">
-                            <span className="text-[9px] font-bold text-brand-text-secondary opacity-70">
-                              Saldo Destino: <b className="text-brand-text-primary dark:text-white">{destSaldo} {item.un || 'UN'}</b>
-                            </span>
-                            <span className="text-[9px] font-bold text-brand-text-secondary opacity-70">
-                              • Giro: <b className="text-brand-text-primary dark:text-white">{Math.round(destMov)}</b>
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Demand Badges */}
-                      {destMov > 0 && destSaldo === 0 && (
-                        <span className="px-2 py-0.5 bg-brand-red/20 text-brand-red text-[8px] font-black rounded border border-brand-red/30 uppercase tracking-widest shrink-0">
-                          🔥 ALTA DEMANDA
-                        </span>
-                      )}
-                      {destMov > 0 && destSaldo > 0 && (
-                        <span className="px-2 py-0.5 bg-brand-blue/20 text-brand-blue text-[8px] font-black rounded border border-brand-blue/30 uppercase tracking-widest shrink-0">
-                          COM GIRO
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Quantity for this specific branch */}
-                    {isSelected && (
-                      <div className="flex items-center justify-between pt-2 border-t border-brand-green/20" onClick={e => e.stopPropagation()}>
-                        <span className="text-[9px] font-black text-brand-green uppercase tracking-widest">Qtd a mandar:</span>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => handleBranchQtyChange(b.code, currentBranchQty - 1)}
-                            className="w-6 h-6 rounded bg-brand-green/20 text-brand-green font-black text-xs hover:bg-brand-green hover:text-white transition-all flex items-center justify-center"
-                          >
-                            -
-                          </button>
-                          <input
-                            type="number"
-                            min={1}
-                            value={currentBranchQty}
-                            onChange={(e) => handleBranchQtyChange(b.code, parseInt(e.target.value) || 0)}
-                            className="w-14 text-center text-xs font-black bg-white dark:bg-black/60 border border-brand-green/40 rounded-lg py-0.5 outline-none focus:ring-1 focus:ring-brand-green text-brand-text-primary dark:text-white"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleBranchQtyChange(b.code, currentBranchQty + 1)}
-                            className="w-6 h-6 rounded bg-brand-green/20 text-brand-green font-black text-xs hover:bg-brand-green hover:text-white transition-all flex items-center justify-center"
-                          >
-                            +
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        {/* Modal Footer */}
-        <div className="p-6 bg-black/[0.03] dark:bg-black/40 border-t border-brand-border/30 dark:border-white/10 flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="text-xs text-brand-text-secondary font-bold">
-            Total a enviar: <b className="text-brand-green font-black text-sm">{totalAllocated} {item.un || 'UN'}</b> para <b className="text-brand-text-primary dark:text-white">{countSelected} filial(ais)</b>
-          </div>
-
-          <div className="flex items-center gap-3 w-full sm:w-auto">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-5 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest text-brand-text-secondary hover:bg-black/5 dark:hover:bg-white/5 transition-all border border-brand-border/20 flex-1 sm:flex-initial cursor-pointer"
-            >
-              Cancelar
-            </button>
-            <button
-              type="button"
-              onClick={handleConfirmTransfer}
-              className="px-6 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest text-white bg-brand-green hover:brightness-110 active:scale-95 transition-all shadow-lg shadow-brand-green/20 flex items-center justify-center gap-2 flex-1 sm:flex-initial cursor-pointer"
-            >
-              <RefreshCcw className="w-4 h-4" /> Confirmar Transferência
-            </button>
-          </div>
-        </div>
-      </motion.div>
-    </div>
   );
 }
 
@@ -5924,7 +4436,15 @@ function Dashboard() {
   };
 
   const steps = useMemo(() => {
-    if (appMode === 'purchases' || appMode === 'sales') {
+    if (appMode === 'sales') {
+      return [
+        'Lendo planilha Excel (.xlsx)',
+        'Detectando códigos, filiais e saldos físicos',
+        'Processando estoques mínimos e máximos',
+        'Finalizando parametrização de estoque'
+      ];
+    }
+    if (appMode === 'purchases') {
       return [
         'Detectando estrutura de ERP',
         'Filtrando transações NFE',
@@ -5984,6 +4504,9 @@ function Dashboard() {
           if (result.inventoryRecords) {
              mergedData.inventoryRecords = [...(mergedData.inventoryRecords || []), ...result.inventoryRecords];
           }
+          if (result.minMaxRecords) {
+             mergedData.minMaxRecords = [...(mergedData.minMaxRecords || []), ...result.minMaxRecords];
+          }
           if (result.groups) mergedData.groups = [...new Set([...(mergedData.groups || []), ...result.groups])];
           if (result.fabs) mergedData.fabs = [...new Set([...(mergedData.fabs || []), ...result.fabs])];
           if (result.filiais) mergedData.filiais = [...new Set([...(mergedData.filiais || []), ...result.filiais])];
@@ -5995,10 +4518,10 @@ function Dashboard() {
 
       setData(mergedData);
       
-      // Auto-switch mode if the uploaded file contains only the opposite data type
+      // Auto-switch mode between purchases and missing_items if the uploaded file contains only the opposite data type
       if (appMode === 'missing_items' && (!mergedData.inventoryRecords || mergedData.inventoryRecords.length === 0) && mergedData.records && mergedData.records.length > 0) {
         setAppMode('purchases');
-      } else if (appMode !== 'missing_items' && (!mergedData.records || mergedData.records.length === 0) && mergedData.inventoryRecords && mergedData.inventoryRecords.length > 0) {
+      } else if (appMode === 'purchases' && (!mergedData.records || mergedData.records.length === 0) && mergedData.inventoryRecords && mergedData.inventoryRecords.length > 0) {
         setAppMode('missing_items');
       }
 
@@ -6066,6 +4589,28 @@ function Dashboard() {
     return mapper[clean] || un;
   };
 
+  const getManufacturerCode = (r: any): string => {
+    const direct = String(
+      r?.num_cat_fab ||
+      r?.num_cat_fabricante ||
+      r?.cod_fabricante ||
+      r?.cod_fab ||
+      ''
+    ).trim();
+    if (direct && direct !== '-' && direct.toUpperCase() !== 'N/I') return direct;
+
+    if (data?.inventoryRecords && r?.cod) {
+      const match = data.inventoryRecords.find(
+        (inv: any) => inv.cod === r.cod && inv.num_cat_fab && String(inv.num_cat_fab).trim() !== ''
+      );
+      if (match?.num_cat_fab) {
+        const found = String(match.num_cat_fab).trim();
+        if (found && found !== '-' && found.toUpperCase() !== 'N/I') return found;
+      }
+    }
+    return '';
+  };
+
   const handleExportExcel = (items: any[], type: string) => {
     const isTrans = type === 'Transferencia';
     let dataToExport: any[] = [];
@@ -6091,13 +4636,11 @@ function Dashboard() {
               'Código': r.cod,
               'Produto': r.desc,
               'Grupo': r.grupo || '',
-              'Curva': r.curva || '',
               'Unidade': expandUnitAbbreviation(r.un),
               'Saldo Origem': r.sourceSaldo || 0,
               'Saldo Destino': r.saldo || 0,
               'Quantidade Recomendada': r.recommendedTransferQty || 0,
-              'Quantidade Desejada': r.desiredQty || 0,
-              'Status': (r.transferStatusLabel || 'Transferível').replace('Parcial', 'Parcial').replace('TRANSF. INSUF.', 'Transferência Insuficiente'),
+              'Quantidade Aprovada': r.desiredQty || 0,
               'Observação': r.transferJustification || '',
               'Compra Complementar': r.transferStatusLabel?.includes('Compra') ? 'SIM' : 'NÃO'
             });
@@ -6105,34 +4648,38 @@ function Dashboard() {
         });
       });
     } else {
-      // Purchases - Agrupar por Fornecedor (r.fab) e depois por Filial/Núcleo
-      const pGroups: Record<string, Record<string, any[]>> = {};
+      // Compras: Agrupar somente por Fornecedor (e manter Código do Fabricante no agrupamento quando tiver)
+      const pGroups: Record<string, any[]> = {};
       items.forEach(item => {
         const vendor = item.fab || 'NÃO INFORMADO';
-        const branch = item.filial ? item.filial.split(' - ')[0] : 'GERAL';
-        if (!pGroups[vendor]) pGroups[vendor] = {};
-        if (!pGroups[vendor][branch]) pGroups[vendor][branch] = [];
-        pGroups[vendor][branch].push(item);
+        if (!pGroups[vendor]) pGroups[vendor] = [];
+        pGroups[vendor].push(item);
       });
 
-      Object.entries(pGroups).forEach(([vendor, branchMap]) => {
-        Object.entries(branchMap).forEach(([branch, groupItems]) => {
-          groupItems.forEach(r => {
-            dataToExport.push({
-              'Fornecedor': vendor,
-              'Filial / Núcleo': branch,
-              'Agrupamento': `FORNECEDOR: ${vendor} | FILIAL: ${branch}`,
-              'Código': r.cod,
-              'Produto': r.desc,
-              'Unidade': expandUnitAbbreviation(r.un),
-              'Saldo Atual': r.saldo || 0,
-              'Quantidade Sugerida': r.suggestedPurchase || 0,
-              'Quantidade Desejada': r.desiredQty || 0,
-              'Quantidade Aprovada': r.desiredQty || 0,
-              'Origem da Necessidade': r.transferStatusLabel?.includes('Parcial') ? 'Transferência Insuficiente' : (r.originReason || r.statusSignal || 'Ruptura'),
-              'Curva': r.curva || '',
-              'Status': r.statusSignal || 'Pendente'
-            });
+      Object.entries(pGroups).forEach(([vendor, groupItems]) => {
+        const sortedItems = [...groupItems].sort((a, b) => {
+          const branchA = a.filial ? a.filial.split(' - ')[0] : 'GERAL';
+          const branchB = b.filial ? b.filial.split(' - ')[0] : 'GERAL';
+          return branchA.localeCompare(branchB) || String(a.cod || '').localeCompare(String(b.cod || ''));
+        });
+
+        sortedItems.forEach(r => {
+          const branch = r.filial ? r.filial.split(' - ')[0] : 'GERAL';
+          const codFab = getManufacturerCode(r);
+          const agrupamento = codFab
+            ? `FORNECEDOR: ${vendor} | CÓD. FABRICANTE: ${codFab}`
+            : `FORNECEDOR: ${vendor}`;
+
+          dataToExport.push({
+            'Fornecedor': vendor,
+            'Filial / Núcleo': branch,
+            'Agrupamento': agrupamento,
+            'Código': r.cod,
+            'Produto': r.desc,
+            'Unidade': expandUnitAbbreviation(r.un),
+            'Saldo Atual': r.saldo || 0,
+            'Quantidade Sugerida': r.suggestedPurchase || 0,
+            'Quantidade Aprovada': r.desiredQty || 0
           });
         });
       });
@@ -6195,96 +4742,135 @@ function Dashboard() {
 
           autoTable(doc, {
             startY: currentY,
-            head: [['CÓDIGO', 'PRODUTO', 'UN', 'GRUPO', 'CURVA', 'SALDO ORIGEM', 'SALDO DESTINO', 'QTD. DESEJADA', 'STATUS']],
+            head: [['CÓDIGO', 'PRODUTO', 'UN', 'GRUPO', 'SALDO ORIGEM', 'SALDO DESTINO', 'QTD. APROVADA']],
             body: groupItems.map(r => [
               r.cod, 
               r.desc, 
               expandUnitAbbreviation(r.un),
               r.grupo || '-',
-              r.curva || '-',
               (r.sourceSaldo || 0).toLocaleString('pt-BR'), 
               (r.saldo || 0).toLocaleString('pt-BR'), 
-              (r.desiredQty || 0).toLocaleString('pt-BR'), 
-              (r.transferStatusLabel || 'OK').replace('Parcial', 'Parcial').replace('TRANSF. INSUF.', 'Transferência Insuficiente')
+              (r.desiredQty || 0).toLocaleString('pt-BR')
             ]),
-            foot: [['TOTAL DA ROTA', `${groupItems.length} itens`, '', '', '', '', '', totalQty.toLocaleString('pt-BR'), '']],
+            foot: [['TOTAL DA ROTA', `${groupItems.length} itens`, '', '', '', '', totalQty.toLocaleString('pt-BR')]],
             theme: 'grid',
             headStyles: { fillColor: [4, 120, 87], textColor: [255, 255, 255], fontSize: 7, halign: 'center', fontStyle: 'bold' },
             footStyles: { fillColor: [236, 253, 245], textColor: [4, 120, 87], fontSize: 7, halign: 'center', fontStyle: 'bold' },
             styles: { fontSize: 7, cellPadding: 2, halign: 'center' },
             columnStyles: { 
-              0: { cellWidth: 20 },
-              1: { cellWidth: 75, halign: 'left' },
-              2: { cellWidth: 15 },
-              3: { cellWidth: 30, halign: 'left' },
-              4: { cellWidth: 12 },
-              5: { cellWidth: 22 },
-              6: { cellWidth: 22 },
-              7: { cellWidth: 25 },
-              8: { cellWidth: 38 }
+              0: { cellWidth: 24 },
+              1: { cellWidth: 105, halign: 'left' },
+              2: { cellWidth: 18 },
+              3: { cellWidth: 42, halign: 'left' },
+              4: { cellWidth: 26 },
+              5: { cellWidth: 26 },
+              6: { cellWidth: 28 }
             }
           });
           currentY = (doc as any).lastAutoTable.finalY + 8;
         });
       });
     } else {
-      // Purchases: Agrupar por Fornecedor e depois por Filial / Núcleo
-      const pGroups: Record<string, Record<string, any[]>> = {};
+      // Compras: Agrupar somente por Fornecedor (e exibir Código do Fabricante quando tiver)
+      const pGroups: Record<string, any[]> = {};
       items.forEach(item => {
         const vendor = item.fab || 'NÃO INFORMADO';
-        const branch = item.filial ? item.filial.split(' - ')[0] : 'GERAL';
-        if (!pGroups[vendor]) pGroups[vendor] = {};
-        if (!pGroups[vendor][branch]) pGroups[vendor][branch] = [];
-        pGroups[vendor][branch].push(item);
+        if (!pGroups[vendor]) pGroups[vendor] = [];
+        pGroups[vendor].push(item);
       });
 
-      Object.entries(pGroups).forEach(([vendor, branchMap]) => {
-        Object.entries(branchMap).forEach(([branch, groupItems]) => {
-          if (currentY > 165) {
-             doc.addPage();
-             drawHeader();
-             currentY = 32;
-          }
+      Object.entries(pGroups).forEach(([vendor, groupItems]) => {
+        if (currentY > 165) {
+           doc.addPage();
+           drawHeader();
+           currentY = 32;
+        }
 
-          const totalQty = groupItems.reduce((acc, r) => acc + (r.desiredQty || 0), 0);
+        const sortedItems = [...groupItems].sort((a, b) => {
+          const branchA = a.filial ? a.filial.split(' - ')[0] : 'GERAL';
+          const branchB = b.filial ? b.filial.split(' - ')[0] : 'GERAL';
+          return branchA.localeCompare(branchB) || String(a.cod || '').localeCompare(String(b.cod || ''));
+        });
 
-          // Sub-header for Vendor + Filial
-          doc.setFillColor(254, 242, 242); // light red
-          doc.rect(14, currentY, 269, 8, 'F');
-          doc.setFontSize(10);
-          doc.setTextColor(185, 28, 28); // brand red
-          doc.setFont('helvetica', 'bold');
-          doc.text(`FORNECEDOR: ${vendor}   |   FILIAL / NÚCLEO: ${branch}   (${groupItems.length} ${groupItems.length === 1 ? 'item' : 'itens'})`, 18, currentY + 5.5);
-          doc.setFont('helvetica', 'normal');
-          currentY += 10;
+        const totalQty = sortedItems.reduce((acc, r) => acc + (r.desiredQty || 0), 0);
+        const codFabs = sortedItems.map(r => getManufacturerCode(r));
+        const uniqueCodFabs = Array.from(new Set(codFabs.filter(Boolean)));
+        const hasCodFab = uniqueCodFabs.length > 0;
 
+        const groupHeaderText = uniqueCodFabs.length === 1
+          ? `FORNECEDOR: ${vendor}   |   CÓD. FABRICANTE: ${uniqueCodFabs[0]}   (${sortedItems.length} ${sortedItems.length === 1 ? 'item' : 'itens'})`
+          : `FORNECEDOR: ${vendor}   (${sortedItems.length} ${sortedItems.length === 1 ? 'item' : 'itens'})`;
+
+        // Sub-header for Vendor (+ Código do Fabricante when single/present)
+        doc.setFillColor(254, 242, 242); // light red
+        doc.rect(14, currentY, 269, 8, 'F');
+        doc.setFontSize(10);
+        doc.setTextColor(185, 28, 28); // brand red
+        doc.setFont('helvetica', 'bold');
+        doc.text(groupHeaderText, 18, currentY + 5.5);
+        doc.setFont('helvetica', 'normal');
+        currentY += 10;
+
+        if (hasCodFab) {
           autoTable(doc, {
             startY: currentY,
-            head: [['CÓDIGO', 'PRODUTO', 'UNIDADE', 'SALDO ATUAL', 'QTD. COMPRA', 'ORIGEM NECESSIDADE']],
-            body: groupItems.map(r => [
-              r.cod, 
-              r.desc, 
-              expandUnitAbbreviation(r.un), 
-              (r.saldo || 0).toLocaleString('pt-BR'), 
-              (r.desiredQty || 0).toLocaleString('pt-BR'), 
-              r.transferStatusLabel?.includes('Parcial') ? 'TRANSFERÊNCIA INSUFICIENTE' : (r.originReason || r.statusSignal || 'RUPTURA')
+            head: [['FILIAL / NÚCLEO', 'CÓDIGO', 'CÓD. FABRICANTE', 'PRODUTO', 'UNIDADE', 'SALDO ATUAL', 'QTD. SUGERIDA', 'QTD. APROVADA']],
+            body: sortedItems.map((r, idx) => [
+              r.filial ? r.filial.split(' - ')[0] : 'GERAL',
+              r.cod,
+              codFabs[idx] || '-',
+              r.desc,
+              expandUnitAbbreviation(r.un),
+              (r.saldo || 0).toLocaleString('pt-BR'),
+              (r.suggestedPurchase || 0).toLocaleString('pt-BR'),
+              (r.desiredQty || 0).toLocaleString('pt-BR')
             ]),
-            foot: [['TOTAL DA FILIAL', `${groupItems.length} itens`, '', '', totalQty.toLocaleString('pt-BR'), '']],
+            foot: [['TOTAL DO FORNECEDOR', `${sortedItems.length} itens`, '', '', '', '', '', totalQty.toLocaleString('pt-BR')]],
             theme: 'grid',
             headStyles: { fillColor: [185, 28, 28], textColor: [255, 255, 255], fontSize: 7, halign: 'center', fontStyle: 'bold' },
             footStyles: { fillColor: [254, 242, 242], textColor: [185, 28, 28], fontSize: 7, halign: 'center', fontStyle: 'bold' },
             styles: { fontSize: 7, cellPadding: 2, halign: 'center' },
-            columnStyles: { 
-              0: { cellWidth: 22 },
-              1: { cellWidth: 115, halign: 'left' },
-              2: { cellWidth: 22 },
-              3: { cellWidth: 25 },
-              4: { cellWidth: 30 },
-              5: { cellWidth: 55 }
+            columnStyles: {
+              0: { cellWidth: 30 },
+              1: { cellWidth: 22 },
+              2: { cellWidth: 28 },
+              3: { cellWidth: 97, halign: 'left' },
+              4: { cellWidth: 20 },
+              5: { cellWidth: 24 },
+              6: { cellWidth: 24 },
+              7: { cellWidth: 24 }
             }
           });
-          currentY = (doc as any).lastAutoTable.finalY + 8;
-        });
+        } else {
+          autoTable(doc, {
+            startY: currentY,
+            head: [['FILIAL / NÚCLEO', 'CÓDIGO', 'PRODUTO', 'UNIDADE', 'SALDO ATUAL', 'QTD. SUGERIDA', 'QTD. APROVADA']],
+            body: sortedItems.map(r => [
+              r.filial ? r.filial.split(' - ')[0] : 'GERAL',
+              r.cod,
+              r.desc,
+              expandUnitAbbreviation(r.un),
+              (r.saldo || 0).toLocaleString('pt-BR'),
+              (r.suggestedPurchase || 0).toLocaleString('pt-BR'),
+              (r.desiredQty || 0).toLocaleString('pt-BR')
+            ]),
+            foot: [['TOTAL DO FORNECEDOR', `${sortedItems.length} itens`, '', '', '', '', totalQty.toLocaleString('pt-BR')]],
+            theme: 'grid',
+            headStyles: { fillColor: [185, 28, 28], textColor: [255, 255, 255], fontSize: 7, halign: 'center', fontStyle: 'bold' },
+            footStyles: { fillColor: [254, 242, 242], textColor: [185, 28, 28], fontSize: 7, halign: 'center', fontStyle: 'bold' },
+            styles: { fontSize: 7, cellPadding: 2, halign: 'center' },
+            columnStyles: {
+              0: { cellWidth: 32 },
+              1: { cellWidth: 24 },
+              2: { cellWidth: 119, halign: 'left' },
+              3: { cellWidth: 22 },
+              4: { cellWidth: 24 },
+              5: { cellWidth: 24 },
+              6: { cellWidth: 24 }
+            }
+          });
+        }
+        currentY = (doc as any).lastAutoTable.finalY + 8;
       });
     }
 
@@ -6319,13 +4905,13 @@ function Dashboard() {
       };
     }
     return {
-      title: 'Dashboard de Vendas',
-      partnerLabel: 'Cliente',
-      partnersLabel: 'Clientes',
-      actionLabel: 'Vendas',
-      icon: TrendingUp,
-      color: 'text-brand-green',
-      barColor: 'bg-brand-green'
+      title: 'Dashboard de Estoque Mínimo & Máximo',
+      partnerLabel: 'Filial / SKU',
+      partnersLabel: 'Filiais e SKUs',
+      actionLabel: 'Parametrização',
+      icon: SlidersHorizontal,
+      color: 'text-emerald-500',
+      barColor: 'bg-emerald-500'
     };
   }, [appMode]);
 
@@ -6480,10 +5066,21 @@ function Dashboard() {
       else if (r.saldo > r.total_mov) statusSignal = 'EXCESSO';
 
       const others = (transferableMap[r.cod] || []).filter(opt => opt.filial !== r.filial.split(' - ')[0]);
-      const transferables = others.map(o => ({
-        ...o,
-        surplus: Math.max(0, Math.floor(o.saldo - (o.total_mov / 12) * 4))
-      })).filter(o => o.surplus > 0);
+      const transferables = others
+        .map(o => ({
+          ...o,
+          sameRegion: isSameRegion(r.filial, o.filial),
+          surplus: o.total_mov === 0 ? o.saldo : Math.max(0, Math.floor(o.saldo - (o.total_mov / 12) * 4))
+        }))
+        .filter(o => o.surplus > 0)
+        .sort((a, b) => {
+          // Prioridade 1: Mesma região (SP x MG)
+          if (a.sameRegion !== b.sameRegion) return a.sameRegion ? -1 : 1;
+          // Prioridade 2: Sem giro primeiro
+          if ((a.total_mov === 0) !== (b.total_mov === 0)) return a.total_mov === 0 ? -1 : 1;
+          // Prioridade 3: Maior excedente
+          return b.surplus - a.surplus;
+        });
       
       const totalNetworkSurplus = transferables.reduce((acc, curr) => acc + curr.surplus, 0);
       const hasTransfer = totalNetworkSurplus > 0;
@@ -6509,14 +5106,22 @@ function Dashboard() {
           transferStatusLabel = 'Direcionado para Transferência';
         }
         
+        const regTag = bestSource.sameRegion ? `(${getRegionLabel(getBranchRegion(bestSource.filial))})` : '(Outra região)';
         transferJustification = recommendedTransferQty < suggestedPurchase
-          ? `Necessidade: ${suggestedPurchase}. Sobra rede: ${totalNetworkSurplus}. Compra complementar: ${suggestedPurchase - totalNetworkSurplus}.`
-          : `Item em ${statusSignal.toLowerCase()}. Sobra disponível na rede.`;
+          ? `Necessidade: ${suggestedPurchase}. Sobra ${regTag}: ${totalNetworkSurplus}. Compra complementar: ${suggestedPurchase - totalNetworkSurplus}.`
+          : `Item em ${statusSignal.toLowerCase()}. Sobra disponível em ${bestSource.filial} ${regTag}.`;
         
         saldoDestino = r.saldo;
       }
       else if (hasDemandElsewhere && availableSurplus > 0) {
-        const destinations = others.filter(o => o.total_mov > 0).sort((a, b) => b.total_mov - a.total_mov);
+        const destinations = others
+          .filter(o => o.total_mov > 0)
+          .sort((a, b) => {
+            const sameA = isSameRegion(r.filial, a.filial);
+            const sameB = isSameRegion(r.filial, b.filial);
+            if (sameA !== sameB) return sameA ? -1 : 1;
+            return b.total_mov - a.total_mov;
+          });
         if (destinations.length > 0) {
           transferDirection = 'SAIDA';
           const bestDest = destinations[0];
@@ -6847,7 +5452,11 @@ function Dashboard() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col relative overflow-hidden bg-brand-bg transition-all duration-300">
         <AnimatePresence mode="wait">
-          {activeModule === 'users' && isAdmin ? (
+          {activeModule === 'sem_giro' ? (
+            <motion.div key="sem_giro" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} className="flex-1 overflow-auto">
+               <SemGiroDashboardView />
+            </motion.div>
+          ) : activeModule === 'users' && isAdmin ? (
             <motion.div key="users" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} className="flex-1 overflow-auto p-8">
                <UsersManagement />
             </motion.div>
@@ -6890,7 +5499,7 @@ function Dashboard() {
               </div>
               <h1 className="text-4xl font-black tracking-tight mb-12 uppercase italic text-black dark:text-white font-sans">SELECIONE A DASHBOARD</h1>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-8 w-full max-w-6xl px-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8 w-full max-w-7xl px-4">
                 <DashboardOption 
                   onClick={() => { setAppMode('purchases'); setScreen('upload'); }}
                   icon={<TrendingDown className="text-brand-blue w-12 h-12" />}
@@ -6914,12 +5523,21 @@ function Dashboard() {
                 />
                 <DashboardOption 
                   onClick={() => { setAppMode('sales'); setScreen('upload'); }}
-                  icon={<TrendingUp className="text-brand-green w-12 h-12" />}
-                  label="COMERCIAL"
-                  title="DASHBOARD VENDAS"
-                  description="Gestão estratégica de faturamento, canais e performance de produtos."
+                  icon={<SlidersHorizontal className="text-emerald-500 w-12 h-12" />}
+                  label="PARAMETRIZAÇÃO"
+                  title="ESTOQUE MÍN / MÁX"
+                  description="Definição de estoque mínimo e máximo por SKU/filial via planilha Excel com edição e cálculo de reposição."
                   accent="green"
-                  subIcon={<BarChart3 className="w-32 h-32" />}
+                  subIcon={<Layers className="w-32 h-32" />}
+                />
+                <DashboardOption 
+                  onClick={() => setActiveModule('sem_giro')}
+                  icon={<Package className="text-emerald-500 w-12 h-12" />}
+                  label="ESTOQUE PARADO"
+                  title="ITENS SEM GIRO"
+                  description="Análise de itens sem giro em 2026 e sugestão inteligente de transferências entre filiais."
+                  accent="green"
+                  subIcon={<ArrowRightLeft className="w-32 h-32" />}
                 />
               </div>
             </motion.div>
@@ -6980,6 +5598,18 @@ function Dashboard() {
                   </div>
                 </div>
 
+                {appMode === 'sales' && (
+                  <div className="mt-4 flex items-center gap-2">
+                    <span className="text-[10px] text-brand-text-secondary font-mono">Deseja um modelo pronto?</span>
+                    <button
+                      onClick={(e) => { e.stopPropagation(); downloadMinMaxTemplateExcel(); }}
+                      className="text-[10px] text-emerald-500 hover:text-emerald-400 font-bold underline font-mono flex items-center gap-1 cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" /> Baixar Planilha Modelo de Estoque Mín/Máx (.xlsx)
+                    </button>
+                  </div>
+                )}
+
               <button 
                 onClick={resetToSelection}
                 className="mt-8 px-6 py-2 rounded-xl bg-brand-container border border-brand-border text-[9px] font-black text-brand-text-secondary hover:text-brand-blue hover:border-brand-blue/30 transition-all uppercase tracking-[0.3em] flex items-center gap-3"
@@ -7009,7 +5639,7 @@ function Dashboard() {
             </div>
             <div className="w-12 h-12 border-4 border-brand-card border-t-brand-blue rounded-full animate-spin mb-8" />
             <h2 className="text-xl font-semibold mb-6">
-              {appMode === 'purchases' || appMode === 'sales' ? "Processando dados financeiros..." : "Processando dados de estoque..."}
+              {appMode === 'purchases' ? "Processando dados de compras..." : appMode === 'sales' ? "Processando dados de estoque mínimo e máximo..." : "Processando dados de estoque..."}
             </h2>
             <div className="w-full max-w-sm space-y-2">
               {steps.map((step, idx) => (
@@ -7049,7 +5679,7 @@ function Dashboard() {
               Tentar Novamente
             </button>
           </motion.div>
-        ) : screen === 'dashboard' && data && filteredData ? (
+        ) : screen === 'dashboard' && data && (filteredData || appMode === 'sales') ? (
           <motion.div 
             key="dashboard"
             initial={{ opacity: 0 }}
@@ -7078,7 +5708,7 @@ function Dashboard() {
                     <div className="flex flex-col">
                       <h2 className="text-[15px] font-black text-brand-text-primary dark:text-white uppercase tracking-tighter leading-none mb-1">
                         {appMode === 'missing_items' ? 'Movimentação de Estoque' : 
-                         appMode === 'purchases' ? 'Inteligência de Compras' : 'Inteligência de Vendas'}
+                         appMode === 'purchases' ? 'Inteligência de Compras' : 'Estoque Mínimo & Máximo'}
                       </h2>
                       <div className="flex items-center gap-1.5">
                         <div className="w-1.5 h-1.5 bg-brand-green rounded-full shadow-[0_0_8px_#10b981]" />
@@ -7096,6 +5726,12 @@ function Dashboard() {
                       <span className="text-[10px] font-black uppercase tracking-widest text-brand-yellow">Estoque</span>
                     </div>
                   )}
+                  {appMode === 'sales' && (
+                    <div className="flex items-center gap-2.5 px-4 py-2 bg-emerald-500/10 border border-emerald-500/20 rounded-xl">
+                      <SlidersHorizontal className="w-4 h-4 text-emerald-500" />
+                      <span className="text-[10px] font-black uppercase tracking-widest text-emerald-500">Mín / Máx</span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3">
@@ -7103,95 +5739,95 @@ function Dashboard() {
                   <div className="flex items-center gap-2">
                     <div className="relative group">
                       <select 
-                        className="bg-brand-card dark:bg-zinc-800 border-2 border-brand-border rounded-xl pl-8 pr-4 py-2.5 text-[10px] font-black uppercase tracking-wider outline-none transition-all appearance-none cursor-pointer focus:ring-4 focus:ring-brand-blue/10 w-[160px] text-brand-text-primary dark:text-white shadow-soft hover:border-brand-blue/40"
+                        className="bg-brand-card dark:bg-[#182338] border border-brand-border dark:border-slate-600/60 rounded-xl pl-8 pr-4 py-2.5 text-[10px] font-black uppercase tracking-wider outline-none transition-all appearance-none cursor-pointer focus:ring-4 focus:ring-brand-blue/15 focus:border-brand-blue w-[160px] text-brand-text-primary dark:text-slate-100 shadow-soft hover:border-brand-blue/60"
                         value={filterGroup}
                         onChange={e => setFilterGroup(e.target.value)}
                       >
-                        <option value="" className="text-brand-text-primary dark:text-white">Grupo: Todos</option>
+                        <option value="" className="bg-white dark:bg-[#182338] text-slate-900 dark:text-slate-100">Grupo: Todos</option>
                         {(appMode === 'missing_items' ? (filteredData.inventory?.availableGroups || []) : (filteredData.availableGroups || [])).map((g: string) => (
-                          <option key={g} value={g} className="text-brand-text-primary dark:text-white">{g}</option>
+                          <option key={g} value={g} className="bg-white dark:bg-[#182338] text-slate-900 dark:text-slate-100">{g}</option>
                         ))}
                       </select>
-                      <Layers className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-brand-text-secondary opacity-60 group-focus-within:text-brand-blue transition-colors" />
+                      <Layers className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-brand-text-secondary opacity-75 group-focus-within:text-brand-blue transition-colors" />
                     </div>
 
                     {appMode === 'purchases' && (
                     <div className="relative group">
                       <select 
-                        className="bg-brand-card dark:bg-zinc-800 border-2 border-brand-border rounded-xl pl-8 pr-4 py-2.5 text-[10px] font-black uppercase tracking-wider outline-none transition-all appearance-none cursor-pointer focus:ring-4 focus:ring-brand-blue/10 w-[180px] text-brand-text-primary dark:text-white shadow-soft hover:border-brand-blue/40"
+                        className="bg-brand-card dark:bg-[#182338] border border-brand-border dark:border-slate-600/60 rounded-xl pl-8 pr-4 py-2.5 text-[10px] font-black uppercase tracking-wider outline-none transition-all appearance-none cursor-pointer focus:ring-4 focus:ring-brand-blue/15 focus:border-brand-blue w-[180px] text-brand-text-primary dark:text-slate-100 shadow-soft hover:border-brand-blue/60"
                         value={filterComprador}
                         onChange={e => setFilterComprador(e.target.value)}
                       >
-                        <option value="" className="text-brand-text-primary dark:text-white">Comprador: Todos</option>
+                        <option value="" className="bg-white dark:bg-[#182338] text-slate-900 dark:text-slate-100">Comprador: Todos</option>
                         {(filteredData.availableCompradores || []).map((c: string) => (
-                          <option key={c} value={c} className="text-brand-text-primary dark:text-white">{c}</option>
+                          <option key={c} value={c} className="bg-white dark:bg-[#182338] text-slate-900 dark:text-slate-100">{c}</option>
                         ))}
                       </select>
-                      <Users className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-brand-text-secondary opacity-60 group-focus-within:text-brand-blue transition-colors" />
+                      <Users className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-brand-text-secondary opacity-75 group-focus-within:text-brand-blue transition-colors" />
                     </div>
                     )}
 
                     {appMode === 'missing_items' && (
                     <div className="relative group">
                       <select 
-                        className="bg-brand-card dark:bg-zinc-800 border-2 border-brand-border rounded-xl pl-8 pr-4 py-2.5 text-[10px] font-black uppercase tracking-wider outline-none transition-all appearance-none cursor-pointer focus:ring-4 focus:ring-brand-blue/10 w-[160px] text-brand-text-primary dark:text-white shadow-soft hover:border-brand-blue/40"
+                        className="bg-brand-card dark:bg-[#182338] border border-brand-border dark:border-slate-600/60 rounded-xl pl-8 pr-4 py-2.5 text-[10px] font-black uppercase tracking-wider outline-none transition-all appearance-none cursor-pointer focus:ring-4 focus:ring-brand-blue/15 focus:border-brand-blue w-[160px] text-brand-text-primary dark:text-slate-100 shadow-soft hover:border-brand-blue/60"
                         value={filterFab}
                         onChange={e => setFilterFab(e.target.value)}
                       >
-                        <option value="" className="text-brand-text-primary dark:text-white">Marca: Todos</option>
+                        <option value="" className="bg-white dark:bg-[#182338] text-slate-900 dark:text-slate-100">Marca: Todos</option>
                         {(appMode === 'missing_items' ? (filteredData.inventory?.availableFabs || []) : (filteredData.availableFabs || [])).map((f: string) => (
-                          <option key={f} value={f} className="text-brand-text-primary dark:text-white">{f}</option>
+                          <option key={f} value={f} className="bg-white dark:bg-[#182338] text-slate-900 dark:text-slate-100">{f}</option>
                         ))}
                       </select>
-                      <Tag className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-brand-text-secondary opacity-60 group-focus-within:text-brand-blue transition-colors" />
+                      <Tag className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-brand-text-secondary opacity-75 group-focus-within:text-brand-blue transition-colors" />
                     </div>
                     )}
 
                     {appMode === 'missing_items' && (
                     <div className="relative group">
                       <select 
-                        className="bg-brand-card dark:bg-zinc-800 border-2 border-brand-border rounded-xl pl-8 pr-4 py-2.5 text-[10px] font-black uppercase tracking-wider outline-none transition-all appearance-none cursor-pointer focus:ring-4 focus:ring-brand-blue/10 w-[120px] text-brand-text-primary dark:text-white shadow-soft hover:border-brand-blue/40"
+                        className="bg-brand-card dark:bg-[#182338] border border-brand-border dark:border-slate-600/60 rounded-xl pl-8 pr-4 py-2.5 text-[10px] font-black uppercase tracking-wider outline-none transition-all appearance-none cursor-pointer focus:ring-4 focus:ring-brand-blue/15 focus:border-brand-blue w-[120px] text-brand-text-primary dark:text-slate-100 shadow-soft hover:border-brand-blue/60"
                         value={filterABC}
                         onChange={e => setFilterABC(e.target.value)}
                       >
-                        <option value="" className="text-brand-text-primary dark:text-white">Curva: Todas</option>
+                        <option value="" className="bg-white dark:bg-[#182338] text-slate-900 dark:text-slate-100">Curva: Todas</option>
                         {['A', 'B', 'C'].map((abc) => (
-                          <option key={abc} value={abc} className="text-brand-text-primary dark:text-white">Curva {abc}</option>
+                          <option key={abc} value={abc} className="bg-white dark:bg-[#182338] text-slate-900 dark:text-slate-100">Curva {abc}</option>
                         ))}
                       </select>
-                      <PieChart className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-brand-text-secondary opacity-60 group-focus-within:text-brand-blue transition-colors" />
+                      <PieChart className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-brand-text-secondary opacity-75 group-focus-within:text-brand-blue transition-colors" />
                     </div>
                     )}
 
                     {(appMode === 'sales' || appMode === 'purchases' || appMode === 'missing_items') && (
                     <div className="relative group">
                       <select 
-                        className="bg-brand-card dark:bg-zinc-800 border-2 border-brand-border rounded-xl pl-8 pr-4 py-2.5 text-[10px] font-black uppercase tracking-wider outline-none transition-all appearance-none cursor-pointer focus:ring-4 focus:ring-brand-blue/10 w-[120px] text-brand-text-primary dark:text-white shadow-soft hover:border-brand-blue/40"
+                        className="bg-brand-card dark:bg-[#182338] border border-brand-border dark:border-slate-600/60 rounded-xl pl-8 pr-4 py-2.5 text-[10px] font-black uppercase tracking-wider outline-none transition-all appearance-none cursor-pointer focus:ring-4 focus:ring-brand-blue/15 focus:border-brand-blue w-[120px] text-brand-text-primary dark:text-slate-100 shadow-soft hover:border-brand-blue/60"
                         value={filterAno}
                         onChange={e => setFilterAno(e.target.value)}
                       >
-                        <option value="" className="text-brand-text-primary dark:text-white">Ano: Todos</option>
+                        <option value="" className="bg-white dark:bg-[#182338] text-slate-900 dark:text-slate-100">Ano: Todos</option>
                         {(appMode === 'missing_items' ? (data?.availableYears || []) : (filteredData?.availableYears || [])).map((yr: string | number) => (
-                          <option key={yr} value={yr} className="text-brand-text-primary dark:text-white">{yr}</option>
+                          <option key={yr} value={yr} className="bg-white dark:bg-[#182338] text-slate-900 dark:text-slate-100">{yr}</option>
                         ))}
                       </select>
-                      <Calendar className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-brand-text-secondary opacity-60 group-focus-within:text-brand-blue transition-colors" />
+                      <Calendar className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-brand-text-secondary opacity-75 group-focus-within:text-brand-blue transition-colors" />
                     </div>
                     )}
                   </div>
 
-                  <div className="h-8 w-px bg-white/10 mx-1 hidden xl:block" />
+                  <div className="h-8 w-px bg-brand-border mx-1 hidden xl:block" />
 
                   <div className="relative group">
                     <input 
                       type="text"
                       placeholder="Pesquisar (*termo* busca somente por N° do Item)..."
-                      className="bg-brand-card dark:bg-zinc-800/50 border border-brand-border dark:border-white/5 rounded-xl pl-10 pr-10 py-2.5 text-[11px] font-black w-[310px] focus:w-[420px] focus:ring-4 focus:ring-brand-blue/10 focus:border-brand-blue/50 outline-none transition-all placeholder:text-brand-text-secondary/50 text-brand-text-primary dark:text-white shadow-soft hover:border-brand-blue/20"
+                      className="bg-brand-card dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/60 rounded-xl pl-10 pr-10 py-2.5 text-[11px] font-black w-[310px] focus:w-[420px] focus:ring-4 focus:ring-brand-blue/15 focus:border-brand-blue outline-none transition-all placeholder:text-brand-text-secondary/70 text-brand-text-primary dark:text-slate-100 shadow-soft hover:border-brand-blue/50"
                       value={searchTerm}
                       onChange={e => setSearchTerm(e.target.value)}
                       title="Pesquise por N° Catálogo, Código ou Descrição. Use *termo* ou **termo** para buscar EXCLUSIVAMENTE pelo N° do item."
                     />
-                    <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-brand-text-secondary opacity-50 group-focus-within:text-brand-blue group-focus-within:opacity-100 transition-all" />
+                    <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-brand-text-secondary opacity-75 group-focus-within:text-brand-blue group-focus-within:opacity-100 transition-all" />
                     {searchTerm && (
                       <button 
                         onClick={() => setSearchTerm('')}
@@ -7205,13 +5841,13 @@ function Dashboard() {
 
                   <div className="h-8 w-px bg-brand-border mx-1 hidden lg:block" />
 
-                  <div className="flex bg-brand-card dark:bg-black/60 border border-brand-border dark:border-white/5 rounded-xl p-0.5 gap-0.5 shadow-inner">
+                  <div className="flex bg-brand-card dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/60 rounded-xl p-0.5 gap-0.5 shadow-inner">
                     <button
                       onClick={() => setTheme('light')}
                       className={`p-2 rounded-lg transition-all flex items-center gap-2 text-[9px] font-black uppercase tracking-widest shrink-0 ${
                         theme === 'light' 
                           ? 'bg-brand-blue text-white shadow-lg shadow-brand-blue/30 scale-[1.02] z-10' 
-                          : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/5'
+                          : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-slate-300 dark:hover:text-white dark:hover:bg-slate-800'
                       }`}
                     >
                       <Sun className="w-3.5 h-3.5" />
@@ -7222,7 +5858,7 @@ function Dashboard() {
                       className={`p-2 rounded-lg transition-all flex items-center gap-2 text-[9px] font-black uppercase tracking-widest shrink-0 ${
                         theme === 'dark' 
                           ? 'bg-brand-blue text-white shadow-lg shadow-brand-blue/30 scale-[1.02] z-10' 
-                          : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/5'
+                          : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-slate-300 dark:hover:text-white dark:hover:bg-slate-800'
                       }`}
                     >
                       <Moon className="w-3.5 h-3.5" />
@@ -7237,6 +5873,24 @@ function Dashboard() {
                       <span className="text-[9px] font-black text-brand-text-primary dark:text-white uppercase leading-none">{user?.displayName || 'Usuário'}</span>
                       <span className="text-[8px] text-brand-text-secondary opacity-50 font-mono">{user?.email}</span>
                     </div>
+                  </div>
+
+                  <div className="h-8 w-px bg-brand-border mx-1 hidden lg:block" />
+
+                  {/* Seletor Rápido de Dashboard: Análise Mín/Máx 4 Etapas vs Produtos em Falta */}
+                  <div className="flex bg-brand-card dark:bg-black/60 border border-brand-border dark:border-white/5 rounded-xl p-0.5 gap-0.5 shadow-inner" title="Mudar Dashboard">
+                    <button
+                      onClick={() => { setActiveModule('dashboard'); setAppMode('missing_items'); }}
+                      className={`p-2 rounded-lg transition-all flex items-center gap-1.5 text-[9px] font-black uppercase tracking-widest shrink-0 cursor-pointer ${
+                        activeModule === 'dashboard' && appMode === 'missing_items' 
+                          ? 'bg-brand-blue text-white shadow-lg shadow-brand-blue/30 scale-[1.02] z-10' 
+                          : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/5'
+                      }`}
+                      title="Produtos em Falta"
+                    >
+                      <PackageSearch className="w-3.5 h-3.5" />
+                      Produtos em Falta
+                    </button>
                   </div>
 
                   <div className="h-8 w-px bg-brand-border mx-1 hidden lg:block" />
@@ -7320,6 +5974,17 @@ function Dashboard() {
                   viewType={viewType}
                   setViewType={setViewType}
                 />
+              ) : appMode === 'sales' ? (
+                <MinMaxDashboardView 
+                  data={data}
+                  setData={setData}
+                  theme={theme}
+                  selectedFiliais={selectedFiliais}
+                  onToggleFilial={onToggleFilial}
+                  onClearFilials={() => setSelectedFiliais([])}
+                  searchTerm={searchTerm}
+                  setSearchTerm={setSearchTerm}
+                />
               ) : (
                 <FinanceDashboardView 
                   data={data} 
@@ -7399,506 +6064,6 @@ function Dashboard() {
   );
 }
 
-function PartnerDetailsModal({ partnerName, filialName, mode, records, onClose }: { partnerName: string, filialName: string, mode: AppMode, records: PurchaseRecord[], onClose: () => void }) {
-  useEffect(() => {
-    const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', handleEsc);
-    return () => window.removeEventListener('keydown', handleEsc);
-  }, [onClose]);
-
-  const labels = mode === 'purchases' ? {
-    partner: 'Fornecedor',
-    action: 'Negociado'
-  } : mode === 'missing_items' ? {
-    partner: 'Fornecedor',
-    action: 'Reposição'
-  } : {
-    partner: 'Cliente',
-    action: 'Faturado'
-  };
-
-  const sortedRecords = useMemo(() => [...records].sort((a, b) => b.total - a.total), [records]);
-
-  const stats = useMemo(() => {
-    const total = records.reduce((acc, r) => acc + r.total, 0);
-    const nfs = [...new Set(records.map(r => `${r.nf}|${r.parceiro}`))].length;
-    const items = [...new Set(records.map(r => r.codItem))].length;
-    const totalQtde = records.reduce((acc, r) => acc + r.qtde, 0);
-    const monthly = Array.from({ length: 12 }, (_, i) => ({
-      name: ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'][i],
-      value: records.filter(r => r.mes === i + 1).reduce((acc, r) => acc + r.total, 0)
-    }));
-
-    const groupsData = records.reduce((acc: Record<string, number>, r) => {
-      const g = r.grupo || 'OUTROS';
-      acc[g] = (acc[g] || 0) + r.total;
-      return acc;
-    }, {});
-    
-    const sortedGroups = Object.entries(groupsData)
-      .map(([name, value]) => ({ name, value }))
-      .sort((a, b) => b.value - a.value);
-
-    return { total, nfs, items, totalQtde, monthly, groups: sortedGroups };
-  }, [records]);
-
-  return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 md:p-8">
-      <motion.div 
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        onClick={onClose}
-        className="absolute inset-0 bg-black/60 dark:bg-black/90 backdrop-blur-3xl"
-      />
-      <motion.div 
-        initial={{ opacity: 0, scale: 0.95, y: 30 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.95, y: 30 }}
-        className="w-full max-w-5xl max-h-[85vh] bg-brand-container border border-brand-border/30 rounded-[2rem] overflow-hidden shadow-[0_50px_100px_-20px_rgba(0,0,0,0.8)] relative z-10 flex flex-col premium-glass"
-        onClick={e => e.stopPropagation()}
-      >
-        <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-brand-blue/40 to-transparent" />
-        
-        {/* Compact Header */}
-        <div className="flex items-center justify-between px-8 py-5 border-b border-brand-border/20 bg-black/[0.02] dark:bg-black/20">
-          <div className="flex items-center gap-6">
-            <div className="w-12 h-12 bg-brand-blue/10 rounded-2xl flex items-center justify-center border border-brand-blue/20 shadow-sm relative">
-              <Users className="text-brand-blue w-6 h-6" />
-              <div className="absolute -top-0.5 -right-0.5 w-3 h-3 bg-brand-green rounded-full border-2 border-brand-container" />
-            </div>
-            <div>
-              <div className="flex items-center gap-3 mb-0.5">
-                <span className="text-[9px] font-black text-brand-blue uppercase tracking-widest font-mono">
-                  {labels.partner.toUpperCase()}
-                </span>
-                <div className="h-1 w-1 rounded-full bg-brand-border" />
-                <span className="text-[9px] font-black text-brand-text-secondary uppercase tracking-widest font-mono opacity-40">
-                  {filialName}
-                </span>
-              </div>
-              <h2 className="text-xl font-black text-brand-text-primary tracking-tight truncate max-w-[500px] uppercase">{partnerName}</h2>
-            </div>
-          </div>
-          <button 
-            onClick={onClose} 
-            className="p-2 hover:bg-brand-red/10 border border-transparent hover:border-brand-red/20 rounded-xl transition-all group"
-          >
-            <X className="w-5 h-5 text-brand-text-secondary group-hover:text-brand-red" />
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-8 space-y-10 custom-scrollbar bg-gradient-to-b from-white/[0.01] to-brand-bg/10">
-          {/* Stats Grid - More compact */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            {[
-              { label: `Total ${labels.action}`, value: formatFullCurrency(stats.total), icon: DollarSign, color: 'text-brand-blue', bar: 'bg-brand-blue' },
-              { label: 'Doc. (NF)', value: stats.nfs, icon: ClipboardList, color: 'text-brand-yellow', bar: 'bg-brand-yellow' },
-              { label: 'Mix SKU', value: stats.items, icon: Package, color: 'text-brand-green', bar: 'bg-brand-green' },
-              { label: 'Volume', value: stats.totalQtde.toLocaleString(), icon: Hash, color: 'text-brand-purple', bar: 'bg-brand-purple' },
-            ].map((s, i) => (
-               <div key={i} className="bg-brand-card/40 border border-brand-border/20 p-5 rounded-2xl relative overflow-hidden group hover:border-brand-blue/20 transition-all shadow-sm flex flex-col justify-between">
-                <div className={`absolute left-0 top-0 w-1 h-full ${s.bar} opacity-20 group-hover:opacity-60 transition-opacity`} />
-                <div className="flex items-center justify-between mb-4">
-                  <span className="text-[8px] text-brand-text-secondary font-black uppercase tracking-[0.2em] font-mono opacity-60">{s.label}</span>
-                  <div className={`p-2 rounded-lg ${s.bar}/10`}>
-                    <s.icon className={`w-3.5 h-3.5 ${s.color}`} />
-                  </div>
-                </div>
-                <div className="text-xl font-black text-brand-text-primary tracking-tighter leading-none">{s.value}</div>
-              </div>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-            {/* Historical Chart */}
-            <div className="lg:col-span-8 bg-brand-card/20 p-6 rounded-[1.5rem] border border-brand-border/10 flex flex-col premium-glass min-h-[350px]">
-              <div className="flex items-center justify-between mb-8">
-                <div className="space-y-1">
-                  <h3 className="text-[9px] font-black uppercase tracking-[0.4em] text-brand-text-secondary font-mono flex items-center gap-4">
-                    <div className="w-10 h-px bg-brand-blue/40" />
-                    DESEMPENHO HISTÓRICO
-                  </h3>
-                </div>
-              </div>
-              <div className="flex-1 min-h-[250px]">
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={stats.monthly} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                    <defs>
-                      <linearGradient id="colorHistPartnerDetail" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor={mode === 'purchases' ? '#4f7cff' : '#38e2a0'} stopOpacity={0.2}/>
-                        <stop offset="95%" stopColor={mode === 'purchases' ? '#4f7cff' : '#38e2a0'} stopOpacity={0}/>
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(255,255,255,0.03)" />
-                    <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 9, fill: '#6b7280', fontWeight: 700 }} />
-                    <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 9, fill: '#4b5563', fontFamily: 'JetBrains Mono' }} tickFormatter={(v) => `R$ ${v >= 1000 ? (v/1000).toFixed(0)+'k' : v}`} />
-                    <Tooltip 
-                      contentStyle={{ backgroundColor: 'rgba(15, 18, 24, 0.95)', border: '1px solid rgba(255, 255, 255, 0.1)', borderRadius: '15px', backdropFilter: 'blur(12px)' }}
-                      formatter={(v: number) => [formatFullCurrency(v), 'Total']}
-                      labelStyle={{ color: '#94a3b8', fontSize: '10px', fontWeight: 'bold', marginBottom: '4px' }}
-                    />
-                    <Area type="monotone" dataKey="value" stroke={mode === 'purchases' ? '#4f7cff' : '#38e2a0'} fillOpacity={1} fill="url(#colorHistPartnerDetail)" strokeWidth={3} />
-                  </AreaChart>
-                </ResponsiveContainer>
-              </div>
-            </div>
-
-            {/* Groups Breakdown */}
-            <div className="lg:col-span-4 bg-brand-card/20 p-6 rounded-[1.5rem] border border-brand-border/10 premium-glass">
-              <div className="space-y-1 mb-8">
-                <h3 className="text-[9px] font-black uppercase tracking-[0.4em] text-brand-text-secondary font-mono flex items-center gap-4">
-                  <div className="w-10 h-px bg-brand-purple/40" />
-                  MIX DE PRODUTOS
-                </h3>
-              </div>
-              <div className="space-y-5 max-h-[250px] overflow-y-auto pr-2 custom-scrollbar">
-                {stats.groups.map((g, i) => {
-                  const max = stats.groups[0].value;
-                  const ratio = (g.value / max) * 100;
-                  return (
-                    <div key={i} className="group cursor-default">
-                      <div className="flex justify-between items-center text-[10px] mb-2">
-                        <span className="truncate pr-4 font-black text-brand-text-primary uppercase tracking-tight opacity-80 group-hover:opacity-100 transition-opacity">{g.name}</span>
-                        <span className="font-mono font-black text-brand-purple text-[9px]">{formatCurrency(g.value)}</span>
-                      </div>
-                      <div className="h-1.5 w-full bg-gray-100 dark:bg-black/40 rounded-full overflow-hidden p-0.5 border border-brand-border">
-                        <motion.div 
-                          initial={{ width: 0 }}
-                          animate={{ width: `${ratio}%` }}
-                          className="h-full bg-brand-purple rounded-full shadow-[0_0_8px_rgba(139,92,246,0.2)] transition-all"
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          {/* Records Table Overlay */}
-          <div className="space-y-6 pb-10">
-             <div className="flex items-center justify-between">
-                <div className="space-y-1">
-                  <h3 className="text-[9px] font-black uppercase tracking-[0.4em] text-brand-text-secondary font-mono flex items-center gap-4">
-                    <div className="w-10 h-px bg-brand-blue/40" />
-                    RELATÓRIO ANALÍTICO
-                  </h3>
-                </div>
-                <div className="text-[8px] text-brand-text-secondary font-mono uppercase tracking-[0.2em] bg-gray-50 dark:bg-white/5 px-3 py-1.5 rounded-lg border border-brand-border">
-                  {records.length} REGISTROS
-                </div>
-            </div>
-            <div className="overflow-hidden rounded-2xl border border-brand-border/30 bg-white dark:bg-brand-card/30 backdrop-blur-sm">
-              <div className="overflow-x-auto custom-scrollbar">
-                <table className="w-full text-left text-[10px] border-collapse">
-                  <thead>
-                    <tr className="bg-gray-100 dark:bg-black/30 text-brand-text-secondary font-black uppercase tracking-[0.1em] border-b border-brand-border font-mono">
-                      <th className="px-6 py-4">NF / DOC</th>
-                      <th className="px-4 py-4">PERÍODO</th>
-                      <th className="px-4 py-4">COD ITEM</th>
-                      <th className="px-4 py-4">DESCRIÇÃO</th>
-                      <th className="px-4 py-4">CATEGORIA</th>
-                      <th className="px-4 py-4 text-right">QNT</th>
-                      <th className="px-6 py-4 text-right">VALOR TOTAL</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-brand-border opacity-95">
-                    {sortedRecords.map((r, i) => (
-                      <tr key={i} className="hover:bg-brand-blue/[0.02] transition-colors group">
-                        <td className="px-6 py-3.5">
-                          <span className="font-mono font-black text-brand-blue opacity-90">{r.nf}</span>
-                        </td>
-                        <td className="px-4 py-3.5 text-brand-text-primary dark:text-brand-text-secondary font-black uppercase tracking-tighter">
-                          {MONTH_NAMES[r.mes - 1]} / {r.ano}
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-brand-text-secondary opacity-60 dark:opacity-40 font-black">{r.codItem}</td>
-                        <td className="px-4 py-3.5 font-black uppercase tracking-tight line-clamp-1 opacity-90 group-hover:opacity-100 transition-opacity">
-                           {r.itemDesc}
-                        </td>
-                        <td className="px-4 py-3.5">
-                           <span className="px-2 py-0.5 bg-brand-purple/10 text-brand-purple rounded border border-brand-purple/20 text-[8px] font-black uppercase tracking-widest font-mono">
-                              {r.grupo || 'OUTROS'}
-                           </span>
-                        </td>
-                        <td className="px-4 py-3.5 text-right font-black text-brand-text-primary">
-                           {r.qtde} <span className="text-[8px] opacity-50">{r.un}</span>
-                        </td>
-                        <td className="px-6 py-3.5 text-right font-black text-brand-text-primary group-hover:text-brand-blue transition-colors">
-                           {formatFullCurrency(r.total)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="p-10 bg-gray-50 dark:bg-black/40 border-t border-brand-border flex items-center justify-center premium-glass">
-          <button 
-            onClick={onClose}
-            className="px-12 py-4 bg-white dark:bg-brand-container hover:bg-brand-blue/5 border border-brand-border rounded-2xl text-[11px] text-brand-text-secondary hover:text-brand-blue font-black uppercase tracking-[0.3em] transition-all shadow-lg flex items-center gap-4"
-          >
-            FECHAR DETALHAMENTO ANALÍTICO <ArrowRight className="w-4 h-4" />
-          </button>
-        </div>
-      </motion.div>
-    </div>
-  );
-}
-
-function GroupDetailsModal({ groupName, filialName, mode, records, onClose, theme }: { groupName: string, filialName: string, mode: AppMode, records: PurchaseRecord[], onClose: () => void, theme: 'light' | 'dark' }) {
-  useEffect(() => {
-    const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', handleEsc);
-    return () => window.removeEventListener('keydown', handleEsc);
-  }, [onClose]);
-
-  const stats = useMemo(() => {
-    const total = records.reduce((acc, r) => acc + r.total, 0);
-    const nfs = new Set(records.map(r => `${r.nf}|${r.parceiro}`)).size;
-    const items = new Set(records.map(r => r.itemDesc)).size;
-    const monthly = Array.from({ length: 12 }, (_, i) => ({
-      name: ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'][i],
-      value: records.filter(r => r.mes === i + 1).reduce((acc, r) => acc + r.total, 0)
-    }));
-
-    const products = records.reduce((acc: Record<string, { value: number, qtde: number, un: string }>, r) => {
-      if (!acc[r.itemDesc]) acc[r.itemDesc] = { value: 0, qtde: 0, un: r.un || 'UN' };
-      acc[r.itemDesc].value += r.total;
-      acc[r.itemDesc].qtde += r.qtde;
-      return acc;
-    }, {});
-    
-    const topProducts = Object.entries(products)
-      .map(([name, data]) => ({ name, value: data.value, qtde: data.qtde, un: data.un }))
-      .sort((a, b) => b.value - a.value)
-      .slice(0, 15);
-
-    return { total, nfs, items, monthly, topProducts };
-  }, [records]);
-
-  return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
-      <motion.div 
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        onClick={onClose}
-        className="absolute inset-0 bg-black/80 backdrop-blur-3xl"
-      />
-      <motion.div 
-        initial={{ opacity: 0, scale: 0.95, y: 30 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.95, y: 30 }}
-        className="w-full max-w-5xl max-h-[85vh] bg-brand-container border border-brand-border/30 rounded-[2rem] overflow-hidden shadow-[0_50px_100px_-20px_rgba(0,0,0,0.8)] relative z-10 flex flex-col premium-glass"
-        onClick={e => e.stopPropagation()}
-      >
-        <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-brand-purple/40 to-transparent" />
-        
-        {/* Compact Header */}
-        <div className="flex items-center justify-between px-8 py-5 border-b border-brand-border/20 bg-black/[0.02] dark:bg-black/20">
-          <div className="flex items-center gap-6">
-            <div className="w-12 h-12 bg-brand-purple/10 rounded-2xl flex items-center justify-center border border-brand-purple/20 shadow-sm">
-              <Package className="text-brand-purple w-6 h-6" />
-            </div>
-            <div>
-              <div className="flex items-center gap-3 mb-0.5">
-                <span className="text-[9px] font-black text-brand-purple uppercase tracking-widest font-mono">
-                  CATEGORIA ERP
-                </span>
-                <div className="h-1 w-1 rounded-full bg-brand-border" />
-                <span className="text-[9px] font-black text-brand-text-secondary uppercase tracking-widest font-mono opacity-40">
-                  {filialName}
-                </span>
-              </div>
-              <h2 className="text-xl font-black text-brand-text-primary tracking-tight truncate max-w-[500px] uppercase">{groupName}</h2>
-            </div>
-          </div>
-          <button 
-            onClick={onClose} 
-            className="p-2 hover:bg-brand-red/10 border border-transparent hover:border-brand-red/20 rounded-xl transition-all group"
-          >
-            <X className="w-5 h-5 text-brand-text-secondary group-hover:text-brand-red" />
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-8 space-y-10 custom-scrollbar bg-gradient-to-b from-white/[0.01] to-brand-bg/10">
-           {/* Summary Cards */}
-           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            <div className="bg-white dark:bg-brand-card/40 border border-brand-border/20 p-6 rounded-2xl relative overflow-hidden group shadow-sm">
-              <div className="absolute left-0 top-0 w-1 h-full bg-brand-blue opacity-40 dark:opacity-20" />
-              <div className="text-[9px] font-black text-brand-text-secondary uppercase tracking-[0.2em] mb-4 opacity-80 dark:opacity-60">VOLUME TOTAL</div>
-              <div className="text-2xl font-black text-brand-text-primary tracking-tighter">{formatFullCurrency(stats.total)}</div>
-            </div>
-            <div className="bg-white dark:bg-brand-card/40 border border-brand-border/20 p-6 rounded-2xl relative overflow-hidden group shadow-sm">
-              <div className="absolute left-0 top-0 w-1 h-full bg-brand-purple opacity-40 dark:opacity-20" />
-              <div className="text-[9px] font-black text-brand-text-secondary uppercase tracking-[0.2em] mb-4 opacity-80 dark:opacity-60">FILIAL CONSOLIDADA</div>
-              <div className="text-[13px] font-black text-brand-text-primary uppercase tracking-tight line-clamp-1">{filialName}</div>
-            </div>
-            <div className="bg-white dark:bg-brand-card/40 border border-brand-border/20 p-6 rounded-2xl relative overflow-hidden group shadow-sm">
-              <div className="absolute left-0 top-0 w-1 h-full bg-brand-green opacity-40 dark:opacity-20" />
-              <div className="text-[9px] font-black text-brand-text-secondary uppercase tracking-[0.2em] mb-4 opacity-80 dark:opacity-60">DIVERSIDADE MIX</div>
-              <div className="text-2xl font-black text-brand-text-primary tracking-tighter">{stats.items} SKUS</div>
-            </div>
-          </div>
-
-          {/* Charts & Top Mix Area */}
-          <div className="space-y-10">
-            {/* Monthly Trend Chart - Full Width */}
-            <div className="h-[350px] bg-white dark:bg-brand-card/20 p-8 rounded-[1.5rem] border border-brand-border/30 dark:border-brand-border/10 premium-glass shadow-sm">
-              <h3 className="text-[9px] font-black uppercase tracking-[0.4em] mb-8 text-brand-text-secondary opacity-80 dark:opacity-60 flex items-center gap-4">
-                <div className="w-10 h-px bg-brand-purple/40" />
-                DYNAMICS DE EVOLUÇÃO MENSAL
-              </h3>
-              <div className="h-[230px]">
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={stats.monthly} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                    <defs>
-                      <linearGradient id="groupGradDetailModal" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#ac75ff" stopOpacity={0.2}/>
-                        <stop offset="95%" stopColor="#ac75ff" stopOpacity={0}/>
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={theme === 'dark' ? "rgba(255,255,255,0.03)" : "rgba(0,0,0,0.05)"} />
-                    <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 9, fill: theme === 'dark' ? '#6b7280' : '#475569', fontWeight: 700 }} />
-                    <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 9, fill: theme === 'dark' ? '#4b5563' : '#475569', fontFamily: 'JetBrains Mono' }} tickFormatter={(v) => `R$ ${v >= 1000 ? (v/1000).toFixed(0)+'k' : v}`} />
-                    <Tooltip 
-                       contentStyle={{ backgroundColor: theme === 'dark' ? '#0f1218' : '#ffffff', border: `1px solid ${theme === 'dark' ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0,0,0,0.1)'}`, borderRadius: '15px', backdropFilter: 'blur(12px)', color: theme === 'dark' ? '#ffffff' : '#0f172a' }}
-                       labelStyle={{ color: theme === 'dark' ? '#94a3b8' : '#475569', fontSize: '10px', fontWeight: 'bold' }}
-                       formatter={(v: number) => [formatFullCurrency(v), 'Operado']}
-                    />
-                    <Area type="monotone" dataKey="value" stroke="#ac75ff" fill="url(#groupGradDetailModal)" strokeWidth={3} />
-                  </AreaChart>
-                </ResponsiveContainer>
-              </div>
-            </div>
-
-            {/* TOP Mix List - Below Chart, Full Visibility */}
-            <div className="bg-white dark:bg-brand-card/20 p-8 rounded-[1.5rem] border border-brand-border/30 dark:border-brand-border/10 premium-glass shadow-sm">
-              <div className="flex items-center justify-between mb-8">
-                <h3 className="text-[9px] font-black uppercase tracking-[0.4em] text-brand-text-secondary opacity-80 dark:opacity-60 flex items-center gap-4">
-                  <div className="w-10 h-px bg-brand-purple/40" />
-                  RANKING TOP MIX (POR VALOR E VOLUME)
-                </h3>
-                <span className="text-[8px] font-black text-brand-text-secondary opacity-60 dark:opacity-40 font-mono tracking-widest uppercase">Análise dos Top 15 Itens</span>
-              </div>
-              
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-x-12 gap-y-6">
-                {stats.topProducts.map((p, i) => {
-                  const maxVal = stats.topProducts[0].value;
-                  const ratio = (p.value / maxVal) * 100;
-                  return (
-                    <div key={i} className="group cursor-default p-4 rounded-xl hover:bg-gray-50 dark:hover:bg-white/[0.02] transition-colors border border-transparent hover:border-brand-border/20">
-                      <div className="flex justify-between items-start mb-3">
-                        <div className="flex flex-col gap-1 max-w-[70%]">
-                           <span className="text-[12px] font-black text-brand-text-primary uppercase tracking-tight line-clamp-1 group-hover:text-brand-purple transition-colors">
-                              {p.name}
-                           </span>
-                           <div className="flex items-center gap-2">
-                              <span className="text-[10px] font-black text-brand-purple font-mono">{formatCurrency(p.value)}</span>
-                              <div className="w-1 h-1 rounded-full bg-brand-border" />
-                              <span className="text-[9px] font-black text-brand-text-secondary opacity-60 dark:opacity-40 font-mono">
-                                 {p.qtde.toLocaleString()} <span className="text-[7px] uppercase">{p.un}</span>
-                              </span>
-                           </div>
-                        </div>
-                        <span className="text-[10px] font-black font-mono text-brand-text-secondary opacity-30 dark:opacity-20">#{String(i+1).padStart(2, '0')}</span>
-                      </div>
-                      <div className="h-1.5 w-full bg-gray-100 dark:bg-black/40 rounded-full overflow-hidden p-0.5 border border-brand-border">
-                        <motion.div 
-                          initial={{ width: 0 }}
-                          animate={{ width: `${ratio}%` }}
-                          transition={{ duration: 1, delay: i * 0.05 }}
-                          className="h-full bg-gradient-to-r from-brand-purple/40 to-brand-purple rounded-full shadow-[0_0_8px_rgba(172,117,255,0.2)]"
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          {/* Records Table Overlay */}
-          <div className="space-y-6 pb-10">
-             <div className="flex items-center justify-between">
-                <div className="space-y-1">
-                  <h3 className="text-[9px] font-black uppercase tracking-[0.4em] text-brand-text-secondary font-mono flex items-center gap-4">
-                    <div className="w-10 h-px bg-brand-blue/40" />
-                    RELATÓRIO ANALÍTICO ({groupName})
-                  </h3>
-                </div>
-                <div className="text-[8px] text-brand-text-secondary font-mono uppercase tracking-[0.2em] bg-gray-50 dark:bg-white/5 px-3 py-1.5 rounded-lg border border-brand-border shadow-sm">
-                  {records.length} REGISTROS
-                </div>
-            </div>
-            <div className="overflow-hidden rounded-2xl border border-brand-border/30 bg-white dark:bg-brand-card/30 backdrop-blur-sm shadow-sm">
-              <div className="overflow-x-auto custom-scrollbar">
-                <table className="w-full text-left text-[10px] border-collapse">
-                  <thead>
-                    <tr className="bg-gray-100 dark:bg-black/30 text-brand-text-secondary font-black uppercase tracking-[0.1em] border-b border-brand-border font-mono">
-                      <th className="px-6 py-4">NF / DOC</th>
-                      <th className="px-4 py-4">PERÍODO</th>
-                      <th className="px-4 py-4">COD ITEM</th>
-                      <th className="px-4 py-4">DESCRIÇÃO</th>
-                      <th className="px-4 py-4">FORNECEDOR</th>
-                      <th className="px-4 py-4 text-right">QNT</th>
-                      <th className="px-6 py-4 text-right">VALOR TOTAL</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-brand-border opacity-95">
-                    {[...records].sort((a, b) => b.total - a.total).map((r, i) => (
-                      <tr key={i} className="hover:bg-brand-blue/[0.02] transition-colors group">
-                        <td className="px-6 py-3.5">
-                          <span className="font-mono font-black text-brand-blue opacity-90">{r.nf}</span>
-                        </td>
-                        <td className="px-4 py-3.5 text-brand-text-primary dark:text-brand-text-secondary font-black uppercase tracking-tighter">
-                          {MONTH_NAMES[r.mes - 1]} / {r.ano}
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-brand-text-secondary opacity-60 dark:opacity-40 font-black">{r.codItem}</td>
-                        <td className="px-4 py-3.5 font-black uppercase tracking-tight line-clamp-1 opacity-90 group-hover:opacity-100 transition-opacity">
-                           {r.itemDesc}
-                        </td>
-                        <td className="px-4 py-3.5">
-                           <span className="px-2 py-0.5 bg-brand-blue/10 text-brand-blue rounded border border-brand-blue/20 text-[8px] font-black uppercase tracking-widest font-mono">
-                              {r.parceiro}
-                           </span>
-                        </td>
-                        <td className="px-4 py-3.5 text-right font-black text-brand-text-primary">
-                           {r.qtde} <span className="text-[8px] opacity-50">{r.un}</span>
-                        </td>
-                        <td className="px-6 py-3.5 text-right font-black text-brand-text-primary group-hover:text-brand-blue transition-colors">
-                           {formatFullCurrency(r.total)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="p-10 bg-black/40 border-t border-brand-border/20 flex items-center justify-center premium-glass">
-          <button 
-            onClick={onClose}
-            className="px-12 py-4 bg-brand-container hover:bg-brand-blue/10 border border-brand-border/30 hover:border-brand-blue/50 rounded-2xl text-[11px] text-brand-text-secondary hover:text-brand-blue font-black uppercase tracking-[0.3em] transition-all shadow-xl flex items-center gap-4"
-          >
-            FECHAR DETALHAMENTO ANALÍTICO <ArrowRight className="w-4 h-4" />
-          </button>
-        </div>
-      </motion.div>
-    </div>
-  );
-}
-
 export default function App() {
   return (
     <AuthProvider>
@@ -7913,28 +6078,28 @@ function AppContent() {
 
 function DashboardOption({ onClick, icon, label, title, description, accent, subIcon }: { onClick: () => void, icon: React.ReactNode, label: string, title: string, description: string, accent: 'blue' | 'yellow' | 'green', subIcon: React.ReactNode }) {
   const cardBorderAndShadow = {
-    blue: 'border-slate-200 dark:border-slate-800/80 hover:border-brand-blue dark:hover:border-brand-blue hover:shadow-2xl hover:shadow-brand-blue/15',
-    yellow: 'border-slate-200 dark:border-slate-800/80 hover:border-brand-yellow dark:hover:border-brand-yellow hover:shadow-2xl hover:shadow-brand-yellow/15',
-    green: 'border-slate-200 dark:border-slate-800/80 hover:border-brand-green dark:hover:border-brand-green hover:shadow-2xl hover:shadow-brand-green/15'
+    blue: 'border-slate-200 dark:border-slate-700/80 hover:border-brand-blue dark:hover:border-blue-400 hover:shadow-2xl hover:shadow-brand-blue/20',
+    yellow: 'border-slate-200 dark:border-slate-700/80 hover:border-brand-yellow dark:hover:border-amber-400 hover:shadow-2xl hover:shadow-brand-yellow/20',
+    green: 'border-slate-200 dark:border-slate-700/80 hover:border-brand-green dark:hover:border-emerald-400 hover:shadow-2xl hover:shadow-brand-green/20'
   };
 
   const labelColors = {
-    blue: 'text-brand-blue/80 dark:text-brand-blue',
-    yellow: 'text-brand-yellow/80 dark:text-brand-yellow',
-    green: 'text-brand-green/80 dark:text-brand-green'
+    blue: 'text-brand-blue/80 dark:text-blue-400',
+    yellow: 'text-brand-yellow/80 dark:text-amber-400',
+    green: 'text-brand-green/80 dark:text-emerald-400'
   };
 
   return (
     <button 
       onClick={onClick}
-      className={`group relative p-10 bg-white dark:bg-[#101524] border-2 rounded-[2rem] transition-all text-left overflow-hidden shadow-lg hover:-translate-y-1 duration-300 ${cardBorderAndShadow[accent]}`}
+      className={`group relative p-10 bg-white dark:bg-[#182338] border-2 rounded-[2rem] transition-all text-left overflow-hidden shadow-lg dark:shadow-slate-950/60 hover:-translate-y-1 duration-300 cursor-pointer ${cardBorderAndShadow[accent]}`}
     >
       <div className={`absolute top-0 left-0 right-0 h-1.5 transition-all duration-300 ${
         accent === 'blue' ? 'bg-brand-blue' :
         accent === 'yellow' ? 'bg-brand-yellow' :
         'bg-brand-green'
       }`} />
-      <div className={`absolute -right-4 -bottom-4 p-4 opacity-[0.03] dark:opacity-[0.06] transition-all transform group-hover:scale-125 group-hover:-translate-x-2 group-hover:-translate-y-2 duration-700 pointer-events-none ${
+      <div className={`absolute -right-4 -bottom-4 p-4 opacity-[0.04] dark:opacity-[0.07] transition-all transform group-hover:scale-125 group-hover:-translate-x-2 group-hover:-translate-y-2 duration-700 pointer-events-none ${
         accent === 'blue' ? 'text-brand-blue' :
         accent === 'yellow' ? 'text-brand-yellow' :
         'text-brand-green'
@@ -7942,17 +6107,17 @@ function DashboardOption({ onClick, icon, label, title, description, accent, sub
         {subIcon}
       </div>
       <div className={`w-20 h-20 rounded-[1.5rem] flex items-center justify-center mb-8 border transition-all duration-500 group-hover:scale-110 shadow-sm ${
-        accent === 'blue' ? 'bg-brand-blue/10 border-brand-blue/20 text-brand-blue' :
-        accent === 'yellow' ? 'bg-brand-yellow/10 border-brand-yellow/20 text-brand-yellow' :
-        'bg-brand-green/10 border-brand-green/20 text-brand-green'
+        accent === 'blue' ? 'bg-brand-blue/10 dark:bg-blue-500/15 border-brand-blue/25 text-brand-blue' :
+        accent === 'yellow' ? 'bg-brand-yellow/10 dark:bg-amber-500/15 border-brand-yellow/25 text-brand-yellow' :
+        'bg-brand-green/10 dark:bg-emerald-500/15 border-brand-green/25 text-brand-green'
       }`}>
         {icon}
       </div>
       <div className={`text-[10px] font-black uppercase tracking-[0.4em] mb-4 font-mono ${labelColors[accent]}`}>{label}</div>
-      <h3 className="text-2xl font-black mb-3 text-black dark:text-white tracking-tight leading-tight group-hover:translate-x-1 transition-transform">
+      <h3 className="text-2xl font-black mb-3 text-slate-900 dark:text-slate-100 tracking-tight leading-tight group-hover:translate-x-1 transition-transform">
         {title}
       </h3>
-      <p className="text-[12px] text-brand-text-secondary leading-relaxed font-semibold opacity-90 group-hover:opacity-100 transition-opacity">
+      <p className="text-[12px] text-brand-text-secondary dark:text-slate-300 leading-relaxed font-medium group-hover:opacity-100 transition-opacity">
         {description}
       </p>
       <div className={`mt-10 flex items-center text-[10px] font-black uppercase tracking-[0.3em] gap-3 group-hover:gap-5 transition-all ${labelColors[accent]}`}>

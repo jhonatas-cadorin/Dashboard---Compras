@@ -49,6 +49,60 @@ export interface InventoryRecord {
   t3: number;
   t4: number;
   mesesByYear?: Record<number, number[]>;
+  vendasAnosAnteriores?: number;
+  vendasAnoAtual?: number;
+  vendas2025?: number;
+  vendasAnoAnterior?: number;
+  vendasPorAno?: Record<number, number>;
+  mediaAnosAnteriores?: number;
+  mediaAnoAtual?: number;
+  mediaMensalPonderada?: number;
+  estoqueMin?: number;
+  estoqueMax?: number;
+  variacaoVendasPct?: number;
+  sigmaD?: number;
+  estoqueSeguranca?: number;
+  nivelServicoZ?: number;
+}
+
+export interface MinMaxRecord {
+  cod: string;
+  num_cat_fab?: string;
+  desc: string;
+  filial: string;
+  grupo: string;
+  fab: string;
+  curva: string;
+  un: string;
+  saldo: number;
+  estoqueMin: number;
+  estoqueMax: number;
+  pontoPedido?: number;
+  mediaMensal: number;
+  leadTimeDias: number;
+  custo: number;
+  preco: number;
+  status: 'ABAIXO_MINIMO' | 'PROXIMO_MINIMO' | 'FAIXA_IDEAL' | 'ACIMA_MAXIMO' | 'SEM_PARAMETRO' | 'RUPTURA' | 'SEM_MOVIMENTO';
+  sugestaoCompra: number;
+  excessoQtd: number;
+  capitalEmRisco: number;
+  isEdited?: boolean;
+  // Multi-year sales analysis & confrontation
+  vendasAnosAnteriores?: number;
+  vendasAnoAtual?: number;
+  vendas2025?: number;
+  vendasAnoAnterior?: number;
+  vendasPorAno?: Record<number, number>;
+  mesesByYear?: Record<number, number[]>;
+  mediaAnosAnteriores?: number;
+  mediaAnoAtual?: number;
+  mediaMensalPonderada?: number;
+  coberturaMeses?: number;
+  variacaoVendasPct?: number;
+  diagnosticoConfronto?: string;
+  sigmaD?: number;
+  estoqueSeguranca?: number;
+  nivelServicoZ?: number;
 }
 
 export interface DashboardData {
@@ -57,7 +111,11 @@ export interface DashboardData {
   rowCount: number;
   filiais: string[];
   availableYears?: number[];
+  yearColumnsInfo?: { year: number; type: 'annual' | 'monthly'; columns: string[] }[];
   
+  // For Min/Max Stock Limit Dashboard
+  minMaxRecords?: MinMaxRecord[];
+
   // For Purchases/Sales
   records?: PurchaseRecord[];
   kpis?: {
@@ -82,3 +140,4 @@ export interface DashboardData {
   groups?: string[];
   fabs?: string[];
 }
+

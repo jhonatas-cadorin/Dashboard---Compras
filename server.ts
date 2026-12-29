@@ -41,8 +41,44 @@ async function startServer() {
     }
   }) : null;
 
-  // In-memory cache for product recommendations to prevent rate limits
+  // In-memory cache and in-flight deduplication for product recommendations
   const recommendationCache = new Map<string, string>();
+  const inFlightRecommendations = new Map<string, Promise<string>>();
+
+  async function generateRecommendationWithRetry(prompt: string, maxAttempts = 3): Promise<string> {
+    if (!ai) {
+      const err: any = new Error('Chave da API Gemini não configurada no servidor.');
+      err.status = 500;
+      throw err;
+    }
+
+    let lastError: any;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: prompt,
+          store: false,
+        });
+
+        const textResult = interaction.output_text?.replace(/"/g, '').trim();
+        if (!textResult) {
+          throw new Error('A IA retornou uma resposta vazia.');
+        }
+        return textResult;
+      } catch (err: any) {
+        lastError = err;
+        const status = Number(err?.status || err?.statusCode || 0);
+        const isTransient = status === 429 || status === 500 || status === 502 || status === 503 || status === 504 || status === 0;
+        if (!isTransient || attempt === maxAttempts) {
+          throw err;
+        }
+        const delayMs = 400 * Math.pow(2, attempt - 1);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+    throw lastError;
+  }
 
   // In-memory cache for Google Drive proxy requests to minimize load times
   const driveProxyCache = new Map<string, { buffer: Buffer, contentType: string, cachedAt: number }>();
@@ -50,81 +86,76 @@ async function startServer() {
   app.post('/api/ai/recommendation', async (req, res) => {
     try {
       if (!ai) {
-        return res.status(500).json({ error: 'Gemini API Key not configured on server' });
+        return res.status(503).json({
+          error: 'Chave da API Gemini não configurada no servidor. Verifique a variável GEMINI_API_KEY.'
+        });
       }
 
       const { item } = req.body;
-      if (!item) {
-        return res.status(400).json({ error: 'Item data is required' });
+      if (!item || !item.cod) {
+        return res.status(400).json({ error: 'Dados do item são obrigatórios.' });
       }
 
-      const cacheKey = `${item.cod}_${item.curva || 'C'}_${item.statusSignal || ''}`;
+      const cacheKey = `${item.cod}_${item.filial || ''}_${item.curva || 'C'}_${item.statusSignal || ''}_${Math.round(Number(item.saldo || 0))}`;
       if (recommendationCache.has(cacheKey)) {
-        console.log(`[Proxy] Servindo recomendação do cache para item: ${item.cod}`);
         return res.json({ recommendation: recommendationCache.get(cacheKey) });
       }
-      
-      const prompt = `Você é um especialista em logística e gestão de estoque. 
-      Analise o seguinte item e forneça uma recomendação estratégica curta (máximo 150 caracteres) para o gestor.
-      
-      Item: ${item.desc}
-      Código: ${item.cod}
-      Curva ABC: ${item.curva}
-      Saldo Atual: ${item.saldo}
-      Média Mensal: ${item.media}
-      Cobertura: ${item.cobertura} meses
-      Status: ${item.statusSignal}
-      
-      Seja direto e prático. Use o idioma Português (Brasil).`;
 
-      try {
-        const result = await ai.models.generateContent({
-          model: 'gemini-3.5-flash',
-          contents: prompt,
+      const coberturaNum = Number(item.cobertura);
+      const coberturaStr = Number.isFinite(coberturaNum) ? coberturaNum.toFixed(1) : '0.0';
+      const mediaNum = Number(item.media);
+      const mediaStr = Number.isFinite(mediaNum) ? mediaNum.toFixed(1) : '0.0';
+
+      const prompt = `Você é um especialista em logística e gestão de estoque.
+Analise o seguinte item e forneça uma recomendação estratégica curta (máximo 150 caracteres) para o gestor.
+
+Item: ${item.desc || 'Não informado'}
+Código: ${item.cod}
+Filial: ${item.filial || 'Não informada'}
+Curva ABC: ${item.curva || 'C'}
+Saldo Atual: ${item.saldo ?? 0}
+Média Mensal: ${mediaStr}
+Cobertura: ${coberturaStr} meses
+Status: ${item.statusSignal || 'REGULAR'}
+
+Seja direto e prático. Responda apenas com a recomendação em Português (Brasil).`;
+
+      let pending = inFlightRecommendations.get(cacheKey);
+      if (!pending) {
+        pending = generateRecommendationWithRetry(prompt).finally(() => {
+          inFlightRecommendations.delete(cacheKey);
         });
+        inFlightRecommendations.set(cacheKey, pending);
+      }
 
-        const textResult = result.text?.replace(/"/g, '').trim() || 'Sem recomendação disponível.';
-        recommendationCache.set(cacheKey, textResult);
+      const textResult = await pending;
+      recommendationCache.set(cacheKey, textResult);
 
-        res.json({ recommendation: textResult });
-      } catch (geminiError: any) {
-        // Extract a clean error string message instead of dumping the entire ApiError JSON stack trace
-        const cleanMsg = geminiError?.message || String(geminiError);
-        const codeText = geminiError?.status || (cleanMsg.includes('429') ? 'STATUS_429_LIMIT' : 'ERROR_PROCESSED');
-        
-        console.warn(`[Proxy] Alerta Gemini API (${codeText}): Ativando recomendação heurística offline.`);
-        
-        // Generate high-quality logistic recommendation fallback instantly
-        const desc = item.desc || 'item';
-        const status = item.statusSignal || '';
-        const curva = item.curva || 'C';
-        const cobertura = parseFloat(item.cobertura) || 0;
-        
-        let fallback = `Estoque estável. Cobertura de ${cobertura.toFixed(1)} meses. Giro dentro do previsto.`;
-        if (status === 'RUPTURA') {
-          fallback = `Alerta de ruptura para ${desc}! Priorizar transferência urgente de outras filiais ou acionar compras em regime de urgência.`;
-        } else if (status === 'EXCESSO') {
-          fallback = `Estoque em excesso detectado (${cobertura.toFixed(1)} meses). Suspender novos pedidos e focar na transferência para filiais necessitadas.`;
-        } else if (status === 'CRITICO') {
-          fallback = `Giro de estoque crítico. Cobertura muito baixa (${cobertura.toFixed(1)} meses). Efetuar transferência urgente das filiais parcerias.`;
-        } else if (curva === 'A') {
-          fallback = `Item estratégico Curva A. Manter nível ideal estável e programar reposição preventiva para evitar paradas operacionais.`;
-        } else if (status === 'SAUDAVEL') {
-          fallback = `Item com estoque equilibrado. Manter acompanhamento regular de consumo sem necessidade de intervenção imediata.`;
-        }
-        
-        // Cache the fallback too to prevent repeated failing requests for the same item during ratelimit period
-        recommendationCache.set(cacheKey, fallback);
-        
-        res.json({ 
-          recommendation: fallback, 
-          isFallback: true, 
-          message: 'Limite de requisições excedido. Exibindo recomendação heurística inteligente.' 
+      return res.json({ recommendation: textResult });
+    } catch (error: any) {
+      const status = Number(error?.status || error?.statusCode || 0);
+      const rawMessage = error?.message || String(error);
+      console.error(`[AI Proxy] Falha na API Gemini (${status || 'UNKNOWN'}):`, rawMessage);
+
+      if (status === 403 || rawMessage.includes('PERMISSION_DENIED') || rawMessage.includes('API_KEY_INVALID')) {
+        return res.status(403).json({
+          error: 'Chave da API Gemini inválida ou sem permissão. Verifique a configuração em Settings > Secrets.'
         });
       }
-    } catch (error: any) {
-      console.error('AI Proxy Error:', error);
-      res.status(500).json({ error: error.message });
+      if (status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
+        return res.status(429).json({
+          error: 'Limite de requisições da API Gemini atingido temporariamente. Tente novamente em instantes.'
+        });
+      }
+      if (status === 404 || rawMessage.includes('NOT_FOUND')) {
+        return res.status(502).json({
+          error: 'Modelo Gemini indisponível no momento. Tente novamente em instantes.'
+        });
+      }
+
+      return res.status(status >= 400 && status < 600 ? status : 502).json({
+        error: 'Não foi possível gerar a recomendação estratégica via IA no momento.'
+      });
     }
   });
 
@@ -283,6 +314,29 @@ async function startServer() {
       const { url, force } = req.query;
       if (!url || typeof url !== 'string') {
         return res.status(400).json({ error: 'URL parameter is required' });
+      }
+
+      // SSRF Security Protection: Validate URL and enforce HTTPS + Google official domain whitelist
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(url);
+      } catch {
+        return res.status(400).json({ error: 'Formato de URL inválido.' });
+      }
+
+      if (parsedUrl.protocol !== 'https:') {
+        return res.status(400).json({ error: 'Apenas conexões seguras HTTPS são permitidas.' });
+      }
+
+      const allowedDomains = ['drive.google.com', 'docs.google.com', 'googleusercontent.com'];
+      const hostname = parsedUrl.hostname.toLowerCase();
+      const isDomainWhitelisted = allowedDomains.some(domain => hostname === domain || hostname.endsWith('.' + domain));
+
+      if (!isDomainWhitelisted) {
+        console.warn(`[SSRF Block] Tentativa de acesso bloqueada para domínio não autorizado: ${hostname}`);
+        return res.status(403).json({ 
+          error: 'Acesso negado: Domínio de destino não autorizado. Apenas domínios oficiais da Google são permitidos (SSRF Protection).' 
+        });
       }
 
       // Cache logic to optimize system speed

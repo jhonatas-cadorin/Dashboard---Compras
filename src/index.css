@@ -28,27 +28,30 @@
 }
 
 .dark {
-  --brand-bg: #090d1a;        /* Deep, rich dark slate backdrop for lower eye strain */
-  --brand-container: #101524; /* Refined slightly elevated dark container */
-  --brand-card: #161c2e;      /* Elegant card background with excellent separation */
-  --brand-hover: #212942;     /* Distinct hover transition state */
-  --brand-border: rgba(255, 255, 255, 0.08); /* Finer, high-contrast borders */
-  
-  --brand-text-primary: #ffffff;
-  --brand-text-secondary: #e2e8f0; /* Slate-200 for incredible contrast on dark background */
-  
-  --glass-bg: rgba(16, 21, 36, 0.75);
-  --input-bg: rgba(0, 0, 0, 0.4);
-  --input-border: rgba(255, 255, 255, 0.12);
-  --input-text: #ffffff;
+  color-scheme: dark;
 
-  --brand-blue: #3b82f6;     /* Vibrant bright blue for high visibility on dark */
-  --brand-green: #34d399;    /* Vibrant emerald for high visibility on dark */
-  --brand-red: #f87171;      /* Vibrant red for high visibility on dark */
-  --brand-orange: #fb923c;   /* Vibrant orange for high visibility on dark */
-  --brand-yellow: #facc15;   /* Vibrant yellow for high visibility on dark */
-  --brand-purple: #c084fc;   /* Vibrant purple for high visibility on dark */
-  --brand-cyan: #22d3ee;     /* Vibrant cyan for high visibility on dark */
+  --brand-bg: #0b1120;        /* Deep, restful slate backdrop */
+  --brand-container: #11192c; /* Clear 1st elevation: headers, drawers, modals */
+  --brand-card: #182338;      /* Distinct 2nd elevation: cards, KPI tiles, tables */
+  --brand-hover: #23324f;     /* Unmistakable interactive hover state */
+  --brand-border: rgba(148, 163, 184, 0.22); /* Crisp, balanced hairline borders */
+  
+  --brand-text-primary: #f1f5f9;   /* Slate-100: high legibility without pure-white glare */
+  --brand-text-secondary: #a8b8cf; /* Calibrated slate for clear hierarchy & WCAG AA+ contrast */
+  
+  --glass-bg: rgba(17, 25, 44, 0.90);
+  --input-bg: #0f172a;
+  --input-border: rgba(148, 163, 184, 0.30);
+  --input-text: #f8fafc;
+
+  /* Rich button-safe brand fills (high contrast with white button labels) */
+  --brand-blue: #3b82f6;
+  --brand-green: #059669;
+  --brand-red: #e11d48;
+  --brand-orange: #ea580c;
+  --brand-yellow: #d97706;
+  --brand-purple: #8b5cf6;
+  --brand-cyan: #0891b2;
 }
 
 @theme {
@@ -88,6 +91,18 @@
     @apply bg-brand-bg text-brand-text-primary font-sans antialiased selection:bg-brand-blue/30 selection:text-white;
     transition: background-color 200ms ease, color 200ms ease;
   }
+
+  /* Native form & dropdown legibility in dark mode */
+  .dark select,
+  .dark option {
+    background-color: #182338;
+    color: #f1f5f9;
+  }
+
+  .dark input::placeholder,
+  .dark textarea::placeholder {
+    color: #7c8ea8;
+  }
 }
 
 /* Suporte para transição de tela inteira (View Transitions API) em navegadores modernos */
@@ -105,27 +120,29 @@
   }
   
   .dark .premium-shadow {
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.03), 0 8px 16px -4px rgba(0, 0, 0, 0.5), 0 4px 6px -2px rgba(0, 0, 0, 0.2);
+    box-shadow: 0 0 0 1px rgba(148, 163, 184, 0.16),
+                0 10px 24px -6px rgba(2, 6, 23, 0.65),
+                0 4px 8px -2px rgba(2, 6, 23, 0.45);
   }
 
   .glow-blue {
-    box-shadow: 0 0 30px -10px rgba(37, 99, 235, 0.4);
+    box-shadow: 0 0 28px -8px rgba(59, 130, 246, 0.45);
   }
   
   .glow-red {
-    box-shadow: 0 0 30px -10px rgba(239, 68, 68, 0.3);
+    box-shadow: 0 0 28px -8px rgba(244, 63, 94, 0.38);
   }
 
   .glow-orange {
-    box-shadow: 0 0 30px -10px rgba(245, 158, 11, 0.3);
+    box-shadow: 0 0 28px -8px rgba(251, 146, 60, 0.38);
   }
 
   .glow-green {
-    box-shadow: 0 0 30px -10px rgba(16, 185, 129, 0.3);
+    box-shadow: 0 0 28px -8px rgba(16, 185, 129, 0.38);
   }
 
   .glow-purple {
-    box-shadow: 0 0 30px -10px rgba(124, 58, 237, 0.3);
+    box-shadow: 0 0 28px -8px rgba(139, 92, 246, 0.38);
   }
   
   .hide-scrollbar {
@@ -139,22 +156,26 @@
 
   .premium-glass {
     background-color: var(--glass-bg);
-    @apply backdrop-blur-3xl border border-brand-border shadow-soft;
+    @apply backdrop-blur-2xl border border-brand-border shadow-soft;
   }
 
   .shadow-soft {
     box-shadow: 0 10px 20px -5px rgba(0, 0, 0, 0.08), 0 5px 10px -5px rgba(0, 0, 0, 0.04);
   }
 
+  .dark .shadow-soft {
+    box-shadow: 0 12px 28px -6px rgba(2, 6, 23, 0.6), 0 4px 10px -4px rgba(2, 6, 23, 0.4);
+  }
+
   .premium-input {
     background-color: var(--input-bg);
     border-color: var(--input-border);
     color: var(--input-text);
-    @apply rounded-xl px-4 py-3 text-sm placeholder-gray-400 focus:border-brand-blue focus:ring-4 focus:ring-brand-blue/5 outline-none transition-all shadow-sm;
+    @apply rounded-xl px-4 py-3 text-sm placeholder-gray-400 focus:border-brand-blue focus:ring-4 focus:ring-brand-blue/15 outline-none transition-all shadow-sm;
   }
 
   .premium-button-primary {
-    @apply px-6 py-2.5 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2 bg-brand-blue text-white hover:bg-brand-blue/90 shadow-md active:scale-[0.98] hover:shadow-brand-blue/20 hover:shadow-xl;
+    @apply px-6 py-2.5 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2 bg-brand-blue text-white hover:bg-brand-blue/90 shadow-md active:scale-[0.98] hover:shadow-brand-blue/25 hover:shadow-xl;
   }
 
   .premium-button-secondary {
@@ -162,22 +183,22 @@
   }
 
   .dark .premium-button-secondary {
-    @apply bg-white/5 border-white/10 text-white hover:bg-white/10;
+    @apply bg-[#1d2a42] border-slate-600/50 text-slate-100 hover:bg-[#263756] hover:border-slate-500/70;
   }
 
   .custom-scrollbar::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+    width: 7px;
+    height: 7px;
   }
   .custom-scrollbar::-webkit-scrollbar-track {
     background: transparent;
   }
   .custom-scrollbar::-webkit-scrollbar-thumb {
-    @apply bg-gray-200 dark:bg-white/10 rounded-full hover:bg-gray-300 dark:hover:bg-white/20 transition-colors;
+    @apply bg-gray-300/80 dark:bg-slate-600/70 rounded-full hover:bg-gray-400 dark:hover:bg-slate-500 transition-colors;
   }
 
   .row-hover {
-    @apply hover:bg-gray-50 dark:hover:bg-brand-blue/[0.03] transition-colors duration-200;
+    @apply hover:bg-gray-50 dark:hover:bg-blue-400/[0.08] transition-colors duration-150;
   }
 
   .premium-card-gradient {
@@ -185,7 +206,7 @@
   }
 
   .dark .premium-card-gradient {
-    background: linear-gradient(135deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0) 100%);
+    background: linear-gradient(135deg, rgba(148, 163, 184, 0.08) 0%, rgba(15, 23, 42, 0) 100%);
   }
 
   .card-light {
@@ -193,23 +214,39 @@
   }
 
   .status-ruptura {
-    background: linear-gradient(135deg, rgba(239, 68, 68, 0.05) 0%, var(--brand-card) 100%);
+    background: linear-gradient(135deg, rgba(239, 68, 68, 0.06) 0%, var(--brand-card) 100%);
   }
   
   .status-saudavel {
-    background: linear-gradient(135deg, rgba(16, 185, 129, 0.05) 0%, var(--brand-card) 100%);
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.06) 0%, var(--brand-card) 100%);
   }
 
   .status-excesso {
-    background: linear-gradient(135deg, rgba(124, 58, 237, 0.05) 0%, var(--brand-card) 100%);
+    background: linear-gradient(135deg, rgba(124, 58, 237, 0.06) 0%, var(--brand-card) 100%);
   }
 
   .status-preventivo {
-    background: linear-gradient(135deg, rgba(6, 182, 212, 0.05) 0%, var(--brand-card) 100%);
+    background: linear-gradient(135deg, rgba(6, 182, 212, 0.06) 0%, var(--brand-card) 100%);
   }
 
   .status-critico {
-    background: linear-gradient(135deg, rgba(245, 158, 11, 0.05) 0%, var(--brand-card) 100%);
+    background: linear-gradient(135deg, rgba(245, 158, 11, 0.06) 0%, var(--brand-card) 100%);
+  }
+
+  .dark .status-ruptura {
+    background: linear-gradient(135deg, rgba(244, 63, 94, 0.14) 0%, var(--brand-card) 75%);
+  }
+  .dark .status-saudavel {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.14) 0%, var(--brand-card) 75%);
+  }
+  .dark .status-excesso {
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.15) 0%, var(--brand-card) 75%);
+  }
+  .dark .status-preventivo {
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.14) 0%, var(--brand-card) 75%);
+  }
+  .dark .status-critico {
+    background: linear-gradient(135deg, rgba(251, 191, 36, 0.14) 0%, var(--brand-card) 75%);
   }
 
   /* Specific light mode optimizations */
@@ -224,59 +261,79 @@
   }
 }
 
-/* Dark mode font contrast & opacity enhancements */
+/* Dark mode semantic text & table clarity refinements */
 .dark html {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Ensure text on cards is extremely legible and never too faint */
-.dark .opacity-10,
-.dark .dark\:opacity-10 {
-  opacity: 0.45 !important;
+/* Luminous accent text shades on dark surfaces while keeping hover:text-white intact */
+.dark .text-brand-blue {
+  color: #60a5fa;
+}
+.dark .text-brand-green {
+  color: #34d399;
+}
+.dark .text-brand-red {
+  color: #fb7185;
+}
+.dark .text-brand-orange {
+  color: #fb923c;
+}
+.dark .text-brand-yellow {
+  color: #fbbf24;
+}
+.dark .text-brand-purple {
+  color: #c084fc;
+}
+.dark .text-brand-cyan {
+  color: #38bdf8;
 }
 
-.dark .opacity-20,
-.dark .dark\:opacity-20 {
-  opacity: 0.65 !important;
+.dark .hover\:text-white:hover {
+  color: #ffffff;
 }
 
-.dark .opacity-30,
-.dark .dark\:opacity-30 {
-  opacity: 0.78 !important; /* Boost extremely low contrast details */
+/* Crisp dark table readability (distinct header, subtle alternating rows, clear dividers) */
+.dark table thead tr {
+  background-color: #131d31;
 }
 
-.dark .opacity-40,
-.dark .dark\:opacity-40 {
-  opacity: 0.85 !important; /* Boost medium contrast details */
+.dark table thead th {
+  color: #cbd5e1;
+  border-bottom-color: rgba(148, 163, 184, 0.22);
 }
 
-.dark .opacity-50,
-.dark .dark\:opacity-50 {
-  opacity: 0.90 !important;
+.dark table tbody tr {
+  border-color: rgba(148, 163, 184, 0.14);
 }
 
-.dark .opacity-60,
-.dark .dark\:opacity-60 {
-  opacity: 0.95 !important;
+.dark table tbody tr:nth-child(even) {
+  background-color: rgba(148, 163, 184, 0.025);
 }
 
-.dark .opacity-70,
-.dark .dark\:opacity-70 {
-  opacity: 0.98 !important;
+.dark table tbody tr:hover {
+  background-color: rgba(96, 165, 250, 0.09);
 }
 
-.dark .opacity-80,
-.dark .dark\:opacity-80,
-.dark .opacity-90,
-.dark .dark\:opacity-90 {
-  opacity: 1 !important;
+/* Prevent dark:border-white/5 from making card/table outlines disappear */
+.dark .dark\:border-white\/5 {
+  border-color: rgba(148, 163, 184, 0.16);
 }
 
-/* Subpixel text rendering support for card text in dark mode */
-.dark .bg-brand-card,
-.dark [class*="bg-brand-card"] {
-  text-shadow: 0 0.5px 1px rgba(0, 0, 0, 0.15);
+/* Keep intentionally muted secondary labels readable without blowing up decorative opacities */
+.dark .text-brand-text-secondary.opacity-40,
+.dark .text-brand-text-secondary.dark\:opacity-40 {
+  opacity: 0.78;
 }
+.dark .text-brand-text-secondary.opacity-50,
+.dark .text-brand-text-secondary.dark\:opacity-50 {
+  opacity: 0.85;
+}
+.dark .text-brand-text-secondary.opacity-60,
+.dark .text-brand-text-secondary.dark\:opacity-60 {
+  opacity: 0.90;
+}
+
 
 

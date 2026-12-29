@@ -242,7 +242,7 @@ export const UsersManagement: React.FC = () => {
             <input 
               type="text" 
               placeholder="Buscar por nome ou e-mail..."
-              className="w-full bg-white dark:bg-white border-2 border-brand-border rounded-xl pl-10 pr-4 py-2 text-xs outline-none focus:border-brand-blue/50 transition-all text-black dark:text-black font-medium"
+              className="w-full bg-white dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/70 rounded-xl pl-10 pr-4 py-2 text-xs outline-none focus:border-brand-blue focus:ring-2 focus:ring-brand-blue/20 transition-all text-slate-900 dark:text-slate-100 font-medium"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
             />
@@ -278,7 +278,7 @@ export const UsersManagement: React.FC = () => {
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
-            className="overflow-hidden bg-brand-card dark:bg-zinc-900 border border-brand-border rounded-2xl shadow-xl p-6"
+            className="overflow-hidden bg-brand-card border border-brand-border rounded-2xl shadow-xl p-6"
           >
             <div className="border-b border-brand-border pb-3 mb-4 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -300,7 +300,7 @@ export const UsersManagement: React.FC = () => {
                   type="text"
                   placeholder="Ex: João da Silva"
                   required
-                  className="w-full bg-white dark:bg-white border-2 border-brand-border rounded-xl px-3 py-2 text-xs outline-none focus:border-brand-blue/50 text-black dark:text-black"
+                  className="w-full bg-white dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/70 rounded-xl px-3 py-2 text-xs outline-none focus:border-brand-blue text-slate-900 dark:text-slate-100"
                   value={newDisplayName}
                   onChange={(e) => setNewDisplayName(e.target.value)}
                 />
@@ -312,7 +312,7 @@ export const UsersManagement: React.FC = () => {
                   type="email"
                   placeholder="Ex: joao@empresa.com"
                   required
-                  className="w-full bg-white dark:bg-white border-2 border-brand-border rounded-xl px-3 py-2 text-xs outline-none focus:border-brand-blue/50 text-black dark:text-black"
+                  className="w-full bg-white dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/70 rounded-xl px-3 py-2 text-xs outline-none focus:border-brand-blue text-slate-900 dark:text-slate-100"
                   value={newEmail}
                   onChange={(e) => setNewEmail(e.target.value)}
                 />
@@ -324,7 +324,7 @@ export const UsersManagement: React.FC = () => {
                   type="password"
                   placeholder="Defina a senha de acesso"
                   required
-                  className="w-full bg-white dark:bg-white border-2 border-brand-border rounded-xl px-3 py-2 text-xs outline-none focus:border-brand-blue/50 text-black dark:text-black"
+                  className="w-full bg-white dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/70 rounded-xl px-3 py-2 text-xs outline-none focus:border-brand-blue text-slate-900 dark:text-slate-100"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                 />
@@ -333,7 +333,7 @@ export const UsersManagement: React.FC = () => {
               <div>
                 <label className="block text-[10px] font-black text-brand-text-secondary uppercase tracking-widest mb-1.5">Perfil de Acesso</label>
                 <select 
-                  className="w-full bg-white dark:bg-white border-2 border-brand-border rounded-xl px-3 py-2 text-xs outline-none focus:border-brand-blue/50 text-black dark:text-black"
+                  className="w-full bg-white dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/70 rounded-xl px-3 py-2 text-xs outline-none focus:border-brand-blue text-slate-900 dark:text-slate-100"
                   value={newRole}
                   onChange={(e) => setNewRole(e.target.value as any)}
                 >
@@ -346,7 +346,7 @@ export const UsersManagement: React.FC = () => {
               <div>
                 <label className="block text-[10px] font-black text-brand-text-secondary uppercase tracking-widest mb-1.5">Status Inicial</label>
                 <select 
-                  className="w-full bg-white dark:bg-white border-2 border-brand-border rounded-xl px-3 py-2 text-xs outline-none focus:border-brand-blue/50 text-black dark:text-black"
+                  className="w-full bg-white dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/70 rounded-xl px-3 py-2 text-xs outline-none focus:border-brand-blue text-slate-900 dark:text-slate-100"
                   value={newStatus}
                   onChange={(e) => setNewStatus(e.target.value as any)}
                 >
@@ -384,7 +384,7 @@ export const UsersManagement: React.FC = () => {
       </AnimatePresence>
 
       {/* Users List Data Table */}
-      <div className="bg-brand-card dark:bg-zinc-900 border border-brand-border rounded-2xl overflow-hidden shadow-xl premium-glass">
+      <div className="bg-brand-card border border-brand-border rounded-2xl overflow-hidden shadow-xl premium-glass">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
@@ -429,7 +429,7 @@ export const UsersManagement: React.FC = () => {
                       <input 
                         type="text"
                         placeholder="Alterar senha"
-                        className="bg-white dark:bg-white border-2 border-brand-border rounded-lg px-2 py-1 text-xs outline-none focus:border-brand-blue text-black dark:text-black w-32"
+                        className="bg-white dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/70 rounded-lg px-2 py-1 text-xs outline-none focus:border-brand-blue text-slate-900 dark:text-slate-100 w-32"
                         value={editPassword}
                         onChange={(e) => setEditPassword(e.target.value)}
                       />
@@ -437,19 +437,19 @@ export const UsersManagement: React.FC = () => {
                       <div className="flex items-center gap-2">
                         {user.password ? (
                           <>
-                            <span className="text-xs font-mono tracking-wider opacity-80 bg-zinc-100 dark:bg-zinc-800/80 px-2 py-0.5 rounded-lg border border-brand-border">
+                            <span className="text-xs font-mono tracking-wider opacity-90 bg-zinc-100 dark:bg-slate-800 px-2 py-0.5 rounded-lg border border-brand-border">
                               {showPasswords[user.uid] ? user.password : '••••••••'}
                             </span>
                             <button 
                               type="button"
                               onClick={() => togglePasswordVisibility(user.uid)}
-                              className="text-zinc-400 hover:text-brand-blue transition-colors p-1"
+                              className="text-slate-400 hover:text-brand-blue transition-colors p-1"
                             >
                               {showPasswords[user.uid] ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                             </button>
                           </>
                         ) : (
-                          <span className="text-[10px] font-black uppercase text-brand-text-secondary opacity-50 bg-black/5 dark:bg-white/5 border border-brand-border px-2 py-0.5 rounded-lg tracking-wider">
+                          <span className="text-[10px] font-black uppercase text-brand-text-secondary bg-black/5 dark:bg-slate-800 border border-brand-border px-2 py-0.5 rounded-lg tracking-wider">
                             LOGIN GOOGLE
                           </span>
                         )}
@@ -460,7 +460,7 @@ export const UsersManagement: React.FC = () => {
                   <td className="px-6 py-4">
                     {editingId === user.uid ? (
                       <select 
-                        className="bg-white dark:bg-white border border-brand-border rounded-lg px-2 py-1 text-xs outline-none focus:border-brand-blue text-black dark:text-black"
+                        className="bg-white dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/70 rounded-lg px-2 py-1 text-xs outline-none focus:border-brand-blue text-slate-900 dark:text-slate-100"
                         value={editRole}
                         onChange={(e) => setEditRole(e.target.value as any)}
                         disabled={user.role === 'Admin Master'}
@@ -485,7 +485,7 @@ export const UsersManagement: React.FC = () => {
                   <td className="px-6 py-4">
                     {editingId === user.uid ? (
                       <select 
-                        className="bg-white dark:bg-white border border-brand-border rounded-lg px-2 py-1 text-xs outline-none focus:border-brand-blue text-black dark:text-black"
+                        className="bg-white dark:bg-[#0f172a] border border-brand-border dark:border-slate-600/70 rounded-lg px-2 py-1 text-xs outline-none focus:border-brand-blue text-slate-900 dark:text-slate-100"
                         value={editStatus}
                         onChange={(e) => setEditStatus(e.target.value as any)}
                         disabled={user.role === 'Admin Master'}
