@@ -47,7 +47,8 @@ import {
   Legend 
 } from 'recharts';
 import { MinMaxRecord, DashboardData } from '../types';
-import { exportMinMaxToExcel, downloadMinMaxTemplateExcel, formatCurrency, formatFullCurrency, processFile, cleanFilialName, calculateSampleStdDev } from '../utils/processFile';
+import { exportMinMaxToExcel, downloadMinMaxTemplateExcel, formatCurrency, formatFullCurrency, cleanFilialName, calculateSampleStdDev } from '../utils/processFile';
+import { processFileInBackground } from '../utils/processFileWorkerClient';
 import { setItemSafe, getItemSafe, removeItemSafe } from '../utils/storage';
 import { useToast } from './Toast';
 
@@ -929,7 +930,7 @@ export default function MinMaxDashboardView({
     if (!file) return;
 
     try {
-      const processed = await processFile(file, 'sales');
+      const processed = await processFileInBackground(file, 'sales');
       if (processed.minMaxRecords && processed.minMaxRecords.length > 0) {
         const cleaned = processed.minMaxRecords.map(r => ({ ...r, filial: cleanFilialName(r.filial).toUpperCase() }));
         setData(prev => ({

@@ -4,6 +4,7 @@ import { collection, getDocs, doc, setDoc, updateDoc, deleteDoc, serverTimestamp
 import { User, Shield, ShieldAlert, Trash2, Edit2, Check, X, Search, Filter, LogOut, UserPlus, Key, Eye, EyeOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useAuth } from '../lib/AuthContext';
+import { useToast } from './Toast';
 
 enum OperationType {
   CREATE = 'create',
@@ -64,6 +65,7 @@ interface UserProfile {
 
 export const UsersManagement: React.FC = () => {
   const { logout } = useAuth();
+  const toast = useToast();
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -141,36 +143,45 @@ export const UsersManagement: React.FC = () => {
       await updateDoc(userRef, updateData);
       setEditingId(null);
       setEditPassword('');
+      toast.success('Usuário atualizado com sucesso.');
       fetchUsers();
     } catch (error) {
       console.error("Error updating user:", error);
-      alert("Erro ao atualizar usuário. Verifique suas permissões.");
+      toast.error("Erro ao atualizar usuário. Verifique suas permissões.");
       handleFirestoreError(error, OperationType.WRITE, path);
     }
   };
 
   const handleDelete = async (uid: string, role: string) => {
     if (role === 'Admin Master') {
-      alert("Não é possível excluir o Administrador Master.");
+      toast.warning("Não é possível excluir o Administrador Master.");
       return;
     }
-    if (!confirm("Tem certeza que deseja excluir este usuário?")) return;
-    
-    const path = `users/${uid}`;
-    try {
-      await deleteDoc(doc(db, 'users', uid));
-      fetchUsers();
-    } catch (error) {
-      console.error("Error deleting user:", error);
-      alert("Erro ao excluir usuário.");
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+    toast.confirm({
+      title: 'Excluir Usuário',
+      message: 'Tem certeza que deseja excluir este usuário? Esta ação não poderá ser desfeita.',
+      confirmLabel: 'Excluir',
+      cancelLabel: 'Cancelar',
+      isDestructive: true,
+      onConfirm: async () => {
+        const path = `users/${uid}`;
+        try {
+          await deleteDoc(doc(db, 'users', uid));
+          toast.success('Usuário excluído com sucesso.');
+          fetchUsers();
+        } catch (error) {
+          console.error("Error deleting user:", error);
+          toast.error("Erro ao excluir usuário.");
+          handleFirestoreError(error, OperationType.DELETE, path);
+        }
+      }
+    });
   };
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newEmail || !newPassword || !newDisplayName) {
-      alert("Por favor, preencha todos os campos obrigatórios.");
+      toast.warning("Por favor, preencha todos os campos obrigatórios.");
       return;
     }
     setIsCreating(true);
@@ -184,7 +195,7 @@ export const UsersManagement: React.FC = () => {
       });
 
       if (emailExists) {
-        alert("Este e-mail já está cadastrado.");
+        toast.warning("Este e-mail já está cadastrado.");
         setIsCreating(false);
         return;
       }
@@ -201,7 +212,7 @@ export const UsersManagement: React.FC = () => {
         createdAt: serverTimestamp()
       });
 
-      alert("Usuário com CPF/E-mail de acesso cadastrado com sucesso!");
+      toast.success("Usuário cadastrado com sucesso!");
       // Reset form fields
       setNewEmail('');
       setNewPassword('');
@@ -212,7 +223,7 @@ export const UsersManagement: React.FC = () => {
       fetchUsers();
     } catch (error: any) {
       console.error("Error creating user:", error);
-      alert("Erro ao registrar usuário no Firestore: " + error.message);
+      toast.error("Erro ao registrar usuário no Firestore: " + error.message);
       handleFirestoreError(error, OperationType.WRITE, 'users');
     } finally {
       setIsCreating(false);

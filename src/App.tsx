@@ -81,7 +81,10 @@ import {
   Calendar,
   Info,
   SlidersHorizontal,
-  Download
+  Download,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -121,8 +124,20 @@ import {
   ReferenceLine
 } from 'recharts';
 import { DashboardData, PurchaseRecord, AppMode } from './types';
-import { processFile, formatCurrency, formatFullCurrency, downloadMinMaxTemplateExcel, cleanFilialName } from './utils/processFile';
+import { formatCurrency, formatFullCurrency, downloadMinMaxTemplateExcel, cleanFilialName } from './utils/processFile';
+import { processFileInBackground } from './utils/processFileWorkerClient';
 import { setItemSafe, getItemSafe } from './utils/storage';
+import { useToast } from './components/Toast';
+import { OrderHistoryModal } from './components/OrderHistoryModal';
+import {
+  loadCartDraft,
+  saveCartDraft,
+  loadOrderHistory,
+  saveOrderHistory,
+  buildOrderHistoryEntry,
+  buildRecentOrderedSkuMap,
+  OrderHistoryEntry,
+} from './utils/orderHistory';
 import { 
   StatusPill, 
   TransferStatusBadge, 
@@ -789,6 +804,7 @@ function InventoryDashboardView({
   const [page, setPage] = useState(0);
   const [selectedItem, setSelectedItem] = useState<any | null>(null);
   const [desiredQtys, setDesiredQtys] = useState<Record<string, number>>({});
+  const toast = useToast();
 
   const { loginWithGoogle, googleAccessToken } = useAuth();
   const [updateSheets, setUpdateSheets] = useState(true);
@@ -904,26 +920,268 @@ function InventoryDashboardView({
     return base;
   }, [filteredData?.filtered, viewMode]);
 
-  const perPage = pageSize === 'all' ? (predictions.length || 1) : pageSize;
-  const slice = useMemo(() => {
-    if (pageSize === 'all') return predictions;
-    return predictions.slice(page * pageSize, (page + 1) * pageSize);
-  }, [predictions, page, pageSize]);
-  const totalPages = pageSize === 'all' ? 1 : Math.max(1, Math.ceil(predictions.length / pageSize));
-
   // Predictive Logic
   const currentMonthIdx = filteredData.currentMonthIdx || 0;
   
   const [localViewType, setLocalViewType] = useState<'grid' | 'table'>('table');
   const viewType = propViewType !== undefined ? propViewType : localViewType;
   const setViewType = propSetViewType !== undefined ? propSetViewType : setLocalViewType;
-  const [cartItems, setCartItems] = useState<Record<string, { item: any, qty: number, sourceFilial?: string, reason?: string }>>({});
+  const [cartItems, setCartItems] = useState<Record<string, { item: any, qty: number, sourceFilial?: string, reason?: string }>>(() => loadCartDraft());
+  const [orderHistory, setOrderHistory] = useState<OrderHistoryEntry[]>(() => loadOrderHistory());
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [purchaseViewMode, setPurchaseViewMode] = useState<'by_branch' | 'consolidated'>('by_branch');
+  const [quickFilter, setQuickFilter] = useState<'ALL' | 'SP_MG_SURPLUS' | 'CURVA_A_RUPTURA' | 'SEM_GIRO_SALDO' | 'SUGESTAO_POS' | 'NO_CARRINHO'>('ALL');
+  const [sortConfig, setSortConfig] = useState<{
+    key: 'default' | 'cod' | 'desc' | 'filial' | 'saldo' | 'total_mov' | 'media' | 'curva' | 'suggestedPurchase' | 'transferBalance' | 'recommendedTransferQty' | 'totalProjected';
+    dir: 'asc' | 'desc';
+  }>({ key: 'default', dir: 'desc' });
   const [transferModalItem, setTransferModalItem] = useState<{ item: any, qty?: number } | null>(null);
   const [transferSelection, setTransferSelection] = useState<{ item: any, qty: number, donorOptions: DonorBranchOption[] } | null>(null);
   const [showPurchaseSweepModal, setShowPurchaseSweepModal] = useState(false);
   const [separationModal, setSeparationModal] = useState<{ isOpen: boolean, destBranch: string, email: string, phone: string } | null>(null);
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
   const [isSendingEmail, setIsSendingEmail] = useState(false);
+
+  // Auto-save do rascunho do carrinho em localStorage
+  useEffect(() => {
+    saveCartDraft(cartItems);
+  }, [cartItems]);
+
+  // Mapa O(1) de SKUs no carrinho (necessário para quickFilter e tabela)
+  const cartItemKeySet = useMemo(() => {
+    const set = new Set<string>();
+    (Object.values(cartItems) as { item: any; qty: number; sourceFilial?: string; reason?: string }[]).forEach((entry) => {
+      if (entry?.item) {
+        set.add(`${entry.item.cod}-${entry.item.filial}`);
+      }
+    });
+    return set;
+  }, [cartItems]);
+
+  const isItemInCart = useCallback((cod: string, filial: string) => {
+    return cartItemKeySet.has(`${cod}-${filial}`);
+  }, [cartItemKeySet]);
+
+  // Mapa de pedidos/transferências recentes (7 dias) para alerta anti-duplicidade
+  const recentOrderedSkuMap = useMemo(() => buildRecentOrderedSkuMap(orderHistory, 7), [orderHistory]);
+
+  const recordOrderHistory = useCallback(
+    (type: 'Compra' | 'Transferencia', channel: 'Excel' | 'PDF' | 'WhatsApp' | 'Email', items: any[], targetLabel?: string) => {
+      if (!items || items.length === 0) return;
+      const entry = buildOrderHistoryEntry({ type, channel, items, targetLabel });
+      setOrderHistory((prev) => {
+        const next = [entry, ...prev].slice(0, 60);
+        saveOrderHistory(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleDeleteHistoryEntry = useCallback(
+    (id: string) => {
+      setOrderHistory((prev) => {
+        const next = prev.filter((e) => e.id !== id);
+        saveOrderHistory(next);
+        return next;
+      });
+      toast.info('Registro removido do histórico.');
+    },
+    [toast]
+  );
+
+  const handleClearOrderHistory = useCallback(() => {
+    toast.confirm({
+      title: 'Limpar Histórico',
+      message: 'Deseja apagar todo o histórico de pedidos e transferências registrados neste navegador?',
+      confirmLabel: 'Limpar Tudo',
+      cancelLabel: 'Cancelar',
+      isDestructive: true,
+      onConfirm: () => {
+        setOrderHistory([]);
+        saveOrderHistory([]);
+        toast.info('Histórico limpo com sucesso.');
+      },
+    });
+  }, [toast]);
+
+  const handleRestoreHistoryToCart = useCallback(
+    (entry: OrderHistoryEntry) => {
+      const invByCod = getInventoryByCodMap(data?.inventoryRecords || []);
+      setCartItems((prev) => {
+        const next = { ...prev };
+        entry.items.forEach((snap) => {
+          const skuRecords = invByCod.get(snap.cod) || [];
+          const matched = skuRecords.find(
+            (ir: any) => ir.filial === snap.filial || getBranchId(ir.filial) === getBranchId(snap.filial)
+          );
+          const itemObj = matched || {
+            cod: snap.cod,
+            desc: snap.desc,
+            un: snap.un || 'UN',
+            filial: snap.filial,
+            fab: snap.fab || 'NÃO INFORMADO',
+            num_cat_fab: snap.num_cat_fab || '',
+            saldo: snap.saldo ?? 0,
+            suggestedPurchase: snap.suggestedPurchase ?? snap.qty,
+            custo: snap.unitCost,
+            total_mov: 0,
+          };
+          const myFilial = itemObj.filial.split(' - ')[0];
+          if (entry.type === 'Transferencia' && snap.sourceFilial) {
+            const srcCode = snap.sourceFilial.split(' - ')[0].trim();
+            const key = `${itemObj.cod}-${itemObj.filial}-${srcCode}`;
+            next[key] = {
+              item: itemObj,
+              qty: snap.qty,
+              sourceFilial: snap.sourceFilial,
+              reason: snap.originReason || 'Restaurado do Histórico',
+            };
+          } else {
+            const key = `${itemObj.cod}-${itemObj.filial}`;
+            next[key] = {
+              item: itemObj,
+              qty: snap.qty,
+              sourceFilial: myFilial,
+              reason: snap.originReason || 'Restaurado do Histórico',
+            };
+          }
+        });
+        return next;
+      });
+      setShowHistoryModal(false);
+      setViewMode(entry.type === 'Compra' ? 'purchases' : 'transfers');
+      toast.success(
+        `${entry.items.length} ${entry.items.length === 1 ? 'item restaurado' : 'itens restaurados'} para ${entry.type === 'Compra' ? 'Compras' : 'Transferências'}.`
+      );
+    },
+    [data?.inventoryRecords, toast]
+  );
+
+  // Contagens dos chips de filtro rápido em uma única passagem O(N)
+  const quickFilterCounts = useMemo(() => {
+    let spMgSurplus = 0;
+    let curvaARuptura = 0;
+    let semGiroSaldo = 0;
+    let sugestaoPos = 0;
+    let noCarrinho = 0;
+
+    for (let i = 0; i < predictions.length; i++) {
+      const r: any = predictions[i];
+      const myFilialCode = r.filial ? r.filial.split(' - ')[0] : '';
+      const donors = transferableMap[r.cod];
+      if (donors && donors.some((opt: any) => opt.saldo > 0 && opt.filial !== myFilialCode && isSameRegion(opt.filial, r.filial))) {
+        spMgSurplus++;
+      }
+      if (r.curva === 'A' && (r.statusSignal === 'RUPTURA' || r.saldo <= 0)) {
+        curvaARuptura++;
+      }
+      if (r.total_mov === 0 && r.saldo > 0) {
+        semGiroSaldo++;
+      }
+      if ((r.suggestedPurchase || 0) > 0) {
+        sugestaoPos++;
+      }
+      if (cartItemKeySet.has(`${r.cod}-${r.filial}`)) {
+        noCarrinho++;
+      }
+    }
+
+    return {
+      ALL: predictions.length,
+      SP_MG_SURPLUS: spMgSurplus,
+      CURVA_A_RUPTURA: curvaARuptura,
+      SEM_GIRO_SALDO: semGiroSaldo,
+      SUGESTAO_POS: sugestaoPos,
+      NO_CARRINHO: noCarrinho,
+    };
+  }, [predictions, transferableMap, cartItemKeySet]);
+
+  // Aplica filtro rápido + ordenação por coluna sobre predictions (zero-copy quando padrão)
+  const processedPredictions = useMemo(() => {
+    let list = predictions;
+    if (quickFilter !== 'ALL') {
+      list = predictions.filter((r: any) => {
+        if (quickFilter === 'SP_MG_SURPLUS') {
+          const myFilialCode = r.filial ? r.filial.split(' - ')[0] : '';
+          const donors = transferableMap[r.cod];
+          return Boolean(donors && donors.some((opt: any) => opt.saldo > 0 && opt.filial !== myFilialCode && isSameRegion(opt.filial, r.filial)));
+        }
+        if (quickFilter === 'CURVA_A_RUPTURA') {
+          return r.curva === 'A' && (r.statusSignal === 'RUPTURA' || r.saldo <= 0);
+        }
+        if (quickFilter === 'SEM_GIRO_SALDO') {
+          return r.total_mov === 0 && r.saldo > 0;
+        }
+        if (quickFilter === 'SUGESTAO_POS') {
+          return (r.suggestedPurchase || 0) > 0;
+        }
+        if (quickFilter === 'NO_CARRINHO') {
+          return cartItemKeySet.has(`${r.cod}-${r.filial}`);
+        }
+        return true;
+      });
+    }
+
+    if (sortConfig.key === 'default') return list;
+
+    const dir = sortConfig.dir === 'asc' ? 1 : -1;
+    const sorted = [...list];
+    sorted.sort((a: any, b: any) => {
+      switch (sortConfig.key) {
+        case 'cod':
+          return PT_COLLATOR.compare(String(a.cod || ''), String(b.cod || '')) * dir;
+        case 'desc':
+          return PT_COLLATOR.compare(String(a.desc || ''), String(b.desc || '')) * dir;
+        case 'filial':
+          return PT_COLLATOR.compare(cleanFilialName(a.filial || ''), cleanFilialName(b.filial || '')) * dir;
+        case 'curva':
+          return PT_COLLATOR.compare(String(a.curva || 'Z'), String(b.curva || 'Z')) * dir;
+        case 'saldo':
+          return ((a.saldo || 0) - (b.saldo || 0)) * dir;
+        case 'total_mov':
+          return ((a.total_mov || 0) - (b.total_mov || 0)) * dir;
+        case 'media':
+          return (((a.total_mov || 0) / 12) - ((b.total_mov || 0) / 12)) * dir;
+        case 'suggestedPurchase':
+          return ((a.suggestedPurchase || 0) - (b.suggestedPurchase || 0)) * dir;
+        case 'transferBalance':
+          return ((a.transferBalance || 0) - (b.transferBalance || 0)) * dir;
+        case 'recommendedTransferQty':
+          return ((a.recommendedTransferQty || 0) - (b.recommendedTransferQty || 0)) * dir;
+        case 'totalProjected':
+          return ((a.totalProjected || 0) - (b.totalProjected || 0)) * dir;
+        default:
+          return 0;
+      }
+    });
+    return sorted;
+  }, [predictions, quickFilter, sortConfig, transferableMap, cartItemKeySet]);
+
+  useEffect(() => {
+    setPage(0);
+  }, [quickFilter, sortConfig.key, sortConfig.dir]);
+
+  const toggleSort = useCallback(
+    (key: 'cod' | 'desc' | 'filial' | 'saldo' | 'total_mov' | 'media' | 'curva' | 'suggestedPurchase' | 'transferBalance' | 'recommendedTransferQty' | 'totalProjected') => {
+      setSortConfig((prev) => {
+        if (prev.key !== key) {
+          const defaultDir = key === 'cod' || key === 'desc' || key === 'filial' || key === 'curva' ? 'asc' : 'desc';
+          return { key, dir: defaultDir };
+        }
+        if (prev.dir === 'desc') return { key, dir: 'asc' };
+        return { key: 'default', dir: 'desc' };
+      });
+    },
+    []
+  );
+
+  const renderSortIcon = (key: string) => {
+    if (sortConfig.key !== key) return <ArrowUpDown className="w-3 h-3 opacity-35 inline-block ml-1 shrink-0" />;
+    return sortConfig.dir === 'asc'
+      ? <ArrowUp className="w-3 h-3 text-brand-blue inline-block ml-1 shrink-0" />
+      : <ArrowDown className="w-3 h-3 text-brand-blue inline-block ml-1 shrink-0" />;
+  };
 
   // Reserva virtual do saldo na sessão (abate transferências pendentes no carrinho em tempo real)
   const reservedBySourceMap = useMemo(() => computeReservedBySourceMap(cartItems), [cartItems]);
@@ -951,7 +1209,7 @@ function InventoryDashboardView({
     const { destBranch, email, phone } = separationModal;
     
     if (method === 'email' && (!email || !email.includes('@'))) {
-      alert('Por favor, informe um e-mail válido.');
+      toast.warning('Por favor, informe um e-mail válido.');
       return;
     }
 
@@ -960,17 +1218,22 @@ function InventoryDashboardView({
     let token = googleAccessToken;
     if (updateSheets) {
       if (!token) {
-        const confirmConnect = window.confirm(
-          "Você escolheu atualizar a planilha do Google Sheets. Para prosseguir, precisamos que você se conecte com sua conta Google. Deseja fazer login agora?"
-        );
+        const confirmConnect = await new Promise<boolean>((resolve) => {
+          toast.confirm({
+            title: 'Conectar ao Google Sheets',
+            message: 'Você escolheu atualizar a planilha do Google Sheets automaticamente. Deseja fazer login com sua conta Google agora?',
+            confirmLabel: 'Conectar Google',
+            cancelLabel: 'Enviar sem Sheets',
+            onConfirm: () => resolve(true),
+            onCancel: () => resolve(false),
+          });
+        });
         if (confirmConnect) {
           try {
             token = await loginWithGoogle();
           } catch (loginErr: any) {
-            alert(`Falha no login com o Google: ${loginErr.message || loginErr}. Prosseguindo com o envio sem atualização automática no Google Sheets.`);
+            toast.warning(`Falha no login com o Google: ${loginErr.message || loginErr}. Prosseguindo sem atualização automática no Sheets.`);
           }
-        } else {
-          console.log("Sem permissão ou login do Google recusado pelo usuário.");
         }
       }
     }
@@ -1012,7 +1275,7 @@ function InventoryDashboardView({
         emailMessage = resData.message || `Solicitação de separação enviada com sucesso para ${email}!`;
       } catch (error: any) {
         console.error('Error sending email:', error);
-        alert(`Erro ao tentar enviar e-mail de separação: ${error.message || error}.\n\nPara agilizar a operação você pode utilizar o botão "Confirmar e Enviar por WhatsApp", que envia sua lista de materiais instantaneamente.`);
+        toast.error(`Erro ao enviar e-mail: ${error.message || error}. Você pode enviar instantaneamente via WhatsApp.`);
         setIsSendingEmail(false);
         return;
       }
@@ -1159,6 +1422,11 @@ function InventoryDashboardView({
       return next;
     });
 
+    // Registrar no histórico de transferências
+    const methodLabel: 'Excel' | 'PDF' | 'WhatsApp' | 'Email' =
+      method === 'email' ? 'Email' : method === 'whatsapp' ? 'WhatsApp' : method === 'pdf' ? 'PDF' : 'Excel';
+    recordOrderHistory('Transferencia', methodLabel, itemsInGroup, destBranch);
+
     if (method === 'whatsapp') {
       const waText = getWhatsAppMessage(destBranch, itemsPayload);
       const cleanPhone = phone ? phone.replace(/\D/g, '') : '';
@@ -1168,13 +1436,13 @@ function InventoryDashboardView({
       
       window.open(waUrl, '_blank');
       
-      alert(`Quantidade atualizada nos estoques locais com sucesso!${sheetsSuccessStr}\n\nO WhatsApp com a mensagem formatada contendo a lista de ${itemsPayload.length} itens foi preparado e aberto em uma nova aba.`);
+      toast.success(`Estoques atualizados! WhatsApp preparado com ${itemsPayload.length} itens para ${destBranch}.${sheetsSuccessStr}`);
     } else if (method === 'pdf') {
-      alert(`Lista de separação para ${destBranch} gerada em arquivo PDF com sucesso! Os estoques correspondentes foram atualizados e a lista foi limpa.${sheetsSuccessStr}`);
+      toast.success(`Lista de separação para ${destBranch} gerada em PDF e registrada no histórico!${sheetsSuccessStr}`);
     } else if (method === 'excel') {
-      alert(`Lista de separação para ${destBranch} gerada em planilha Excel com sucesso! Os estoques correspondentes foram atualizados e a lista foi limpa.${sheetsSuccessStr}`);
+      toast.success(`Lista de separação para ${destBranch} gerada em Excel e registrada no histórico!${sheetsSuccessStr}`);
     } else {
-      alert((emailMessage || `Solicitação de separação enviada com sucesso para ${destBranch} e e-mail ${email}! Os estoques correspondentes foram atualizados e os itens removidos da lista de transferências.`) + sheetsSuccessStr);
+      toast.success((emailMessage || `Solicitação enviada para ${destBranch} (${email}) e registrada no histórico!`) + sheetsSuccessStr);
     }
 
     setSeparationModal(null);
@@ -1186,20 +1454,6 @@ function InventoryDashboardView({
       setSelectedSources([]);
     }
   }, [transferSelection]);
-
-  const cartItemKeySet = useMemo(() => {
-    const set = new Set<string>();
-    (Object.values(cartItems) as { item: any; qty: number; sourceFilial?: string; reason?: string }[]).forEach((entry) => {
-      if (entry?.item) {
-        set.add(`${entry.item.cod}-${entry.item.filial}`);
-      }
-    });
-    return set;
-  }, [cartItems]);
-
-  const isItemInCart = useCallback((cod: string, filial: string) => {
-    return cartItemKeySet.has(`${cod}-${filial}`);
-  }, [cartItemKeySet]);
 
   const allBranches = useMemo(() => {
     if (!data?.inventoryRecords) return [];
@@ -1218,7 +1472,7 @@ function InventoryDashboardView({
     if (!destFilialCode) return;
     const sourceFilialCode = item.filial ? item.filial.split(' - ')[0].trim() : '';
     if (sourceFilialCode === destFilialCode) {
-      alert("O núcleo de destino não pode ser igual ao núcleo de origem.");
+      toast.warning("O núcleo de destino não pode ser igual ao núcleo de origem.");
       return;
     }
 
@@ -1450,21 +1704,33 @@ function InventoryDashboardView({
 
   const clearCartByMode = () => {
     const isTransferMode = viewMode === 'transfers';
-    setCartItems(prev => {
-      const newCart = { ...prev };
-      Object.entries(newCart).forEach(([key, value]: [string, any]) => {
-        if (!value || !value.item) return;
-        const itemBranch = getBranchId(value.item.filial || '');
-        const sourceBranch = value.sourceFilial ? getBranchId(value.sourceFilial) : itemBranch;
-        const isTransferItem = sourceBranch !== itemBranch;
-        
-        if (isTransferMode && isTransferItem) {
-          delete newCart[key];
-        } else if (!isTransferMode && !isTransferItem) {
-          delete newCart[key];
-        }
-      });
-      return newCart;
+    toast.confirm({
+      title: isTransferMode ? 'Limpar Lista de Transferências' : 'Limpar Lista de Compras',
+      message: isTransferMode
+        ? 'Deseja remover todos os itens da fila de transferências?'
+        : 'Deseja remover todos os itens da fila de compras?',
+      confirmLabel: 'Limpar Lista',
+      cancelLabel: 'Cancelar',
+      isDestructive: true,
+      onConfirm: () => {
+        setCartItems(prev => {
+          const newCart = { ...prev };
+          Object.entries(newCart).forEach(([key, value]: [string, any]) => {
+            if (!value || !value.item) return;
+            const itemBranch = getBranchId(value.item.filial || '');
+            const sourceBranch = value.sourceFilial ? getBranchId(value.sourceFilial) : itemBranch;
+            const isTransferItem = sourceBranch !== itemBranch;
+            
+            if (isTransferMode && isTransferItem) {
+              delete newCart[key];
+            } else if (!isTransferMode && !isTransferItem) {
+              delete newCart[key];
+            }
+          });
+          return newCart;
+        });
+        toast.info(isTransferMode ? 'Lista de transferências limpa.' : 'Lista de compras limpa.');
+      },
     });
   };
 
@@ -1538,7 +1804,7 @@ function InventoryDashboardView({
     });
 
     setCartItems(newCart);
-    alert(`Processamento concluído: ${transferCount} transferências e ${purchaseCount} compras automáticas geradas (prioridade SP × MG e reserva virtual aplicados).`);
+    toast.success(`Processamento concluído: ${transferCount} transferências e ${purchaseCount} compras automáticas geradas (prioridade SP × MG e reserva virtual aplicados).`);
   };
 
   const { purchaseItems, transferItems } = useMemo(() => {
@@ -1713,7 +1979,101 @@ function InventoryDashboardView({
     return groups;
   }, [purchaseItems]);
 
-  const actionFilteredData = slice;
+  // Resumo consolidado por fornecedor (unifica o mesmo SKU entre múltiplas filiais)
+  const consolidatedPurchasesByVendor = useMemo(() => {
+    const vendorMap = new Map<
+      string,
+      {
+        vendor: string;
+        totalUnits: number;
+        totalCost: number;
+        uniqueSkus: number;
+        multiBranchCount: number;
+        items: Array<{
+          cod: string;
+          desc: string;
+          un: string;
+          num_cat_fab: string;
+          totalQty: number;
+          totalEstimatedCost: number;
+          isMultiBranch: boolean;
+          branches: Array<{ branch: string; qty: number; saldo: number; cartKey: string }>;
+        }>;
+      }
+    >();
+
+    purchaseItems.forEach((item: any) => {
+      const vendor = item.fab || 'NÃO INFORMADO';
+      const branch = cleanFilialName(item.filial || 'GERAL').toUpperCase();
+      const qty = Number(item.desiredQty || 1);
+      const unitCost = getUnitCost(item);
+
+      if (!vendorMap.has(vendor)) {
+        vendorMap.set(vendor, {
+          vendor,
+          totalUnits: 0,
+          totalCost: 0,
+          uniqueSkus: 0,
+          multiBranchCount: 0,
+          items: [],
+        });
+      }
+      const vGroup = vendorMap.get(vendor)!;
+      vGroup.totalUnits += qty;
+      vGroup.totalCost += qty * unitCost;
+
+      let existing = vGroup.items.find((x) => x.cod === item.cod);
+      if (!existing) {
+        existing = {
+          cod: item.cod,
+          desc: item.desc,
+          un: item.un || 'UN',
+          num_cat_fab: item.num_cat_fab || '',
+          totalQty: 0,
+          totalEstimatedCost: 0,
+          isMultiBranch: false,
+          branches: [],
+        };
+        vGroup.items.push(existing);
+      }
+
+      existing.totalQty += qty;
+      existing.totalEstimatedCost += qty * unitCost;
+      const existingBranch = existing.branches.find((b) => b.branch === branch);
+      if (existingBranch) {
+        existingBranch.qty += qty;
+      } else {
+        existing.branches.push({
+          branch,
+          qty,
+          saldo: Number(item.saldo || 0),
+          cartKey: item.cartKey || `${item.cod}-${item.filial}`,
+        });
+      }
+    });
+
+    const result = Array.from(vendorMap.values()).map((v) => {
+      v.items.forEach((it) => {
+        it.isMultiBranch = it.branches.length > 1;
+        it.branches.sort((a, b) => b.qty - a.qty);
+      });
+      v.items.sort((a, b) => Number(b.isMultiBranch) - Number(a.isMultiBranch) || PT_COLLATOR.compare(a.desc || '', b.desc || ''));
+      v.uniqueSkus = v.items.length;
+      v.multiBranchCount = v.items.filter((it) => it.isMultiBranch).length;
+      return v;
+    });
+
+    result.sort((a, b) => b.totalCost - a.totalCost || b.totalUnits - a.totalUnits);
+    return result;
+  }, [purchaseItems]);
+
+  const effectiveSlice = useMemo(() => {
+    if (pageSize === 'all') return processedPredictions;
+    return processedPredictions.slice(page * pageSize, (page + 1) * pageSize);
+  }, [processedPredictions, page, pageSize]);
+
+  const effectiveTotalPages = pageSize === 'all' ? 1 : Math.max(1, Math.ceil(processedPredictions.length / pageSize));
+  const actionFilteredData = effectiveSlice;
 
   const virtualScroll = useVirtualScroll({
     count: actionFilteredData.length,
@@ -1722,18 +2082,18 @@ function InventoryDashboardView({
   });
 
   const predictiveVirtualScroll = useVirtualScroll({
-    count: predictions.length,
+    count: processedPredictions.length,
     rowHeight: 52,
     overscan: 8
   });
 
   useEffect(() => {
     virtualScroll.scrollToTop();
-  }, [page, pageSize, filters.search, filters.filial, filters.group, filters.fab, filters.criterio, filters.abc]);
+  }, [page, pageSize, quickFilter, sortConfig.key, sortConfig.dir, filters.search, filters.filial, filters.group, filters.fab, filters.criterio, filters.abc]);
 
   useEffect(() => {
     predictiveVirtualScroll.scrollToTop();
-  }, [filters.search, filters.filial, filters.group, filters.fab, filters.criterio, filters.abc]);
+  }, [quickFilter, sortConfig.key, sortConfig.dir, filters.search, filters.filial, filters.group, filters.fab, filters.criterio, filters.abc]);
 
   return (
     <React.Fragment>
@@ -1755,6 +2115,23 @@ function InventoryDashboardView({
             filterAno={filterAno}
             onClose={() => setShowPurchaseSweepModal(false)}
             onApplySweep={handleApplyPurchaseSweep}
+          />
+        )}
+        {showHistoryModal && (
+          <OrderHistoryModal
+            entries={orderHistory}
+            onClose={() => setShowHistoryModal(false)}
+            onExportExcel={(items, type) => {
+              onExportExcel(items, type);
+              toast.success('Arquivo Excel reexportado do histórico!');
+            }}
+            onExportPDF={(items, type) => {
+              onExportPDF(items, type);
+              toast.success('Arquivo PDF reexportado do histórico!');
+            }}
+            onRestoreToCart={handleRestoreHistoryToCart}
+            onDeleteEntry={handleDeleteHistoryEntry}
+            onClearAll={handleClearOrderHistory}
           />
         )}
       </AnimatePresence>
@@ -1919,8 +2296,21 @@ function InventoryDashboardView({
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
-
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowHistoryModal(true)}
+              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-brand-card dark:bg-black/50 hover:bg-brand-blue/10 border border-brand-border dark:border-white/10 text-[10px] font-black uppercase tracking-widest text-brand-text-secondary hover:text-brand-blue transition-all cursor-pointer"
+              title="Ver histórico de pedidos e transferências"
+            >
+              <History className="w-3.5 h-3.5" />
+              Histórico
+              {orderHistory.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-md bg-brand-blue/15 text-brand-blue font-mono text-[9px]">
+                  {orderHistory.length}
+                </span>
+              )}
+            </button>
           </div>
         </div>
 
@@ -2039,8 +2429,56 @@ function InventoryDashboardView({
               </div>
             </div>
 
-        {predictions.length === 0 && (
-          <div className="flex flex-col items-center justify-center py-32 px-10 text-center animate-in fade-in duration-700 bg-brand-card/20 rounded-[3rem] border border-brand-border/20 backdrop-blur-xl">
+        {/* Barra de Chips de Filtro Rápido + Atalhos de Lote */}
+        {(viewMode === 'standard' || viewMode === 'predictive') && predictions.length > 0 && (
+          <div className="px-6 py-3.5 border-b border-brand-border/40 bg-brand-card/60 dark:bg-black/25 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                { id: 'ALL' as const, label: 'Todos', count: quickFilterCounts.ALL, activeCls: 'bg-brand-blue text-white border-brand-blue shadow-sm' },
+                { id: 'SP_MG_SURPLUS' as const, label: 'Sobra SP × MG', count: quickFilterCounts.SP_MG_SURPLUS, activeCls: 'bg-brand-green text-white border-brand-green shadow-sm' },
+                { id: 'CURVA_A_RUPTURA' as const, label: 'Curva A Ruptura', count: quickFilterCounts.CURVA_A_RUPTURA, activeCls: 'bg-brand-red text-white border-brand-red shadow-sm' },
+                { id: 'SEM_GIRO_SALDO' as const, label: 'Sem Giro c/ Saldo', count: quickFilterCounts.SEM_GIRO_SALDO, activeCls: 'bg-amber-600 text-white border-amber-600 shadow-sm' },
+                { id: 'SUGESTAO_POS' as const, label: 'Sugestão > 0', count: quickFilterCounts.SUGESTAO_POS, activeCls: 'bg-brand-purple text-white border-brand-purple shadow-sm' },
+                { id: 'NO_CARRINHO' as const, label: 'No Carrinho', count: quickFilterCounts.NO_CARRINHO, activeCls: 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 border-slate-800 dark:border-slate-200 shadow-sm' },
+              ].map((chip) => {
+                const isActive = quickFilter === chip.id;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => setQuickFilter(chip.id)}
+                    className={`px-3 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-wider border transition-all flex items-center gap-1.5 cursor-pointer ${
+                      isActive
+                        ? chip.activeCls
+                        : 'bg-brand-bg/70 dark:bg-white/[0.04] text-brand-text-secondary border-brand-border/50 dark:border-white/10 hover:border-brand-blue/40 hover:text-brand-text-primary'
+                    }`}
+                  >
+                    <span>{chip.label}</span>
+                    <span className={`px-1.5 py-0.2 rounded-md font-mono text-[8px] ${isActive ? 'bg-white/20 text-current' : 'bg-black/5 dark:bg-white/10'}`}>
+                      {chip.count.toLocaleString('pt-BR')}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {sortConfig.key !== 'default' && (
+                <button
+                  type="button"
+                  onClick={() => setSortConfig({ key: 'default', dir: 'desc' })}
+                  className="px-2.5 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-wider bg-brand-blue/10 text-brand-blue border border-brand-blue/25 hover:bg-brand-blue hover:text-white transition-all flex items-center gap-1 cursor-pointer"
+                  title="Restaurar ordenação padrão"
+                >
+                  <X className="w-3 h-3" /> Ordem Padrão
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {processedPredictions.length === 0 && (viewMode === 'standard' || viewMode === 'predictive') && (
+          <div className="flex flex-col items-center justify-center py-32 px-10 text-center animate-in fade-in duration-700 bg-brand-card/20 rounded-[3rem] border border-brand-border/20">
             <div className="w-24 h-24 bg-brand-border/20 rounded-[2.5rem] flex items-center justify-center mb-8 border-2 border-brand-border/10">
               <Search className="w-10 h-10 text-brand-text-secondary opacity-30" />
             </div>
@@ -2048,18 +2486,28 @@ function InventoryDashboardView({
             <p className="text-brand-text-secondary max-w-sm font-medium opacity-60 leading-relaxed uppercase text-[10px] tracking-widest font-mono">
               Não encontramos nenhum registro que corresponda aos filtros atuais ou ao termo de pesquisa digitado.
             </p>
-            {filters.search && (
-               <button 
-                onClick={() => setFilters.setSearch('')}
-                className="mt-8 px-8 py-3 bg-brand-blue/10 text-brand-blue rounded-2xl text-[10px] font-black uppercase tracking-widest hover:bg-brand-blue hover:text-white transition-all border border-brand-blue/20"
-               >
-                 Limpar Pesquisa
-               </button>
-            )}
+            <div className="flex flex-wrap items-center justify-center gap-3 mt-8">
+              {quickFilter !== 'ALL' && (
+                <button
+                  onClick={() => setQuickFilter('ALL')}
+                  className="px-6 py-3 bg-brand-purple/10 text-brand-purple rounded-2xl text-[10px] font-black uppercase tracking-widest hover:bg-brand-purple hover:text-white transition-all border border-brand-purple/20 cursor-pointer"
+                >
+                  Limpar Filtro Rápido
+                </button>
+              )}
+              {filters.search && (
+                <button 
+                  onClick={() => setFilters.setSearch('')}
+                  className="px-8 py-3 bg-brand-blue/10 text-brand-blue rounded-2xl text-[10px] font-black uppercase tracking-widest hover:bg-brand-blue hover:text-white transition-all border border-brand-blue/20 cursor-pointer"
+                >
+                  Limpar Pesquisa
+                </button>
+              )}
+            </div>
           </div>
         )}
 
-        {predictions.length > 0 && viewMode === 'predictive' && (
+        {processedPredictions.length > 0 && viewMode === 'predictive' && (
           <motion.div 
             initial={{ opacity: 0, y: 15 }}
             animate={{ opacity: 1, y: 0 }}
@@ -2087,7 +2535,7 @@ function InventoryDashboardView({
 
             {viewType === 'grid' ? (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4">
-                {predictions.slice(0, 100).map((r: any, idx: number) => {
+                {processedPredictions.slice(0, 100).map((r: any, idx: number) => {
                   const s = r.ruptureRisk;
                   const color = s === 'CRÍTICO' ? '#ef4444' : s === 'MÉDIO' ? '#f59e0b' : '#10b981';
                   
@@ -2263,7 +2711,7 @@ function InventoryDashboardView({
                   <div className="flex items-center gap-2">
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-brand-purple/10 border border-brand-purple/20 text-brand-purple text-[10px] font-bold">
                       <Zap className="w-3 h-3 text-brand-purple" />
-                      Virtualizado: {predictiveVirtualScroll.renderedCount} de {predictions.length.toLocaleString()} itens no DOM
+                      Virtualizado: {predictiveVirtualScroll.renderedCount} de {processedPredictions.length.toLocaleString()} itens no DOM
                     </span>
                   </div>
                   {predictiveVirtualScroll.scrollTop > 200 && (
@@ -2279,25 +2727,25 @@ function InventoryDashboardView({
                   <table className="w-full text-left text-xs border-separate border-spacing-0">
                     <thead className="sticky top-0 bg-brand-container z-20 shadow-xs">
                       <tr>
-                        <th className="px-6 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Cód</th>
-                        <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Descrição</th>
+                        <th onClick={() => toggleSort('cod')} className="px-6 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono cursor-pointer hover:text-brand-purple select-none whitespace-nowrap">Cód{renderSortIcon('cod')}</th>
+                        <th onClick={() => toggleSort('desc')} className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono cursor-pointer hover:text-brand-purple select-none whitespace-nowrap">Descrição{renderSortIcon('desc')}</th>
                         {filters.criterio === 'TRANSFERENCIA' ? (
                           <>
                             <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Filial Origem</th>
                             <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Saldo Origem</th>
                             <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Filial Destino</th>
                             <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono">Saldo Destino</th>
-                            <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Qtd. Recomendada</th>
+                            <th onClick={() => toggleSort('recommendedTransferQty')} className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono cursor-pointer hover:text-brand-purple select-none whitespace-nowrap">Qtd. Recomendada{renderSortIcon('recommendedTransferQty')}</th>
                             <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Qtd. Desejada</th>
                             <th className="px-6 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Status / Justificativa</th>
                           </>
                         ) : (
                           <>
-                            <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono text-center">Filial</th>
-                            <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Saldo</th>
-                            <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Mov. 12M</th>
-                            <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Demanda 4m</th>
-                            <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Sugestão</th>
+                            <th onClick={() => toggleSort('filial')} className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono text-center cursor-pointer hover:text-brand-purple select-none whitespace-nowrap">Filial{renderSortIcon('filial')}</th>
+                            <th onClick={() => toggleSort('saldo')} className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono cursor-pointer hover:text-brand-purple select-none whitespace-nowrap">Saldo{renderSortIcon('saldo')}</th>
+                            <th onClick={() => toggleSort('total_mov')} className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono cursor-pointer hover:text-brand-purple select-none whitespace-nowrap">Mov. 12M{renderSortIcon('total_mov')}</th>
+                            <th onClick={() => toggleSort('totalProjected')} className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono cursor-pointer hover:text-brand-purple select-none whitespace-nowrap">Demanda 4m{renderSortIcon('totalProjected')}</th>
+                            <th onClick={() => toggleSort('suggestedPurchase')} className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono cursor-pointer hover:text-brand-purple select-none whitespace-nowrap">Sugestão{renderSortIcon('suggestedPurchase')}</th>
                             <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono">Qtd. Desejada</th>
                             <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono text-center">Transferência / Núcleos</th>
                           </>
@@ -2308,21 +2756,33 @@ function InventoryDashboardView({
                     <tbody className="divide-y divide-white/5">
                       {predictiveVirtualScroll.topSpacerHeight > 0 && (
                         <tr style={{ height: `${predictiveVirtualScroll.topSpacerHeight}px` }} aria-hidden="true" className="pointer-events-none select-none border-0">
-                          <td colSpan={filters.criterio === 'TRANSFERENCIA' ? 10 : 8} style={{ height: `${predictiveVirtualScroll.topSpacerHeight}px`, padding: 0, border: 0 }} />
+                          <td colSpan={10} style={{ height: `${predictiveVirtualScroll.topSpacerHeight}px`, padding: 0, border: 0 }} />
                         </tr>
                       )}
-                      {predictions.slice(predictiveVirtualScroll.startIndex, predictiveVirtualScroll.endIndex).map((r: any, relativeIdx: number) => {
+                      {processedPredictions.slice(predictiveVirtualScroll.startIndex, predictiveVirtualScroll.endIndex).map((r: any, relativeIdx: number) => {
                         const idx = predictiveVirtualScroll.startIndex + relativeIdx;
                         const transferInfo = getTransferFiliais(r);
+                        const rowKey = `${r.cod}-${r.filial}`;
+                        const recentBadge = recentOrderedSkuMap.get(rowKey);
                         return (
                           <tr key={`${r.cod}-${r.filial}-${idx}`} 
-                            className="hover:bg-brand-purple/[0.03] transition-all group duration-300 cursor-pointer"
+                            className="hover:bg-brand-purple/[0.03] transition-colors group cursor-pointer"
                             onClick={() => setSelectedItem(r)}
                           >
                             <td className="px-6 py-4 font-mono font-black text-[10px] text-brand-purple opacity-80">#{r.cod}</td>
                             <td className="px-4 py-4">
                               <div className="text-[13px] font-black text-brand-text-primary break-words max-w-[320px] group-hover:text-brand-purple transition-colors select-all" title={r.desc}>{r.desc}</div>
-                              <div className="text-[9px] uppercase font-bold text-brand-text-secondary mt-0.5 opacity-60 tracking-widest">{r.curva} • {r.grupo}</div>
+                              <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                <span className="text-[9px] uppercase font-bold text-brand-text-secondary opacity-60 tracking-widest">{r.curva} • {r.grupo}</span>
+                                {recentBadge && (
+                                  <span
+                                    className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[8px] font-black uppercase tracking-wider"
+                                    title={`Já incluído em ${recentBadge.type === 'Compra' ? 'Compra' : 'Transferência'} (${recentBadge.qty} un.)`}
+                                  >
+                                    {recentBadge.daysAgo === 0 ? 'Pedido hoje' : `Pedido há ${recentBadge.daysAgo}d`}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             {filters.criterio === 'TRANSFERENCIA' ? (
                               <>
@@ -2467,7 +2927,7 @@ function InventoryDashboardView({
                       )})}
                       {predictiveVirtualScroll.bottomSpacerHeight > 0 && (
                         <tr style={{ height: `${predictiveVirtualScroll.bottomSpacerHeight}px` }} aria-hidden="true" className="pointer-events-none select-none border-0">
-                          <td colSpan={filters.criterio === 'TRANSFERENCIA' ? 10 : 8} style={{ height: `${predictiveVirtualScroll.bottomSpacerHeight}px`, padding: 0, border: 0 }} />
+                          <td colSpan={10} style={{ height: `${predictiveVirtualScroll.bottomSpacerHeight}px`, padding: 0, border: 0 }} />
                         </tr>
                       )}
                     </tbody>
@@ -2510,27 +2970,50 @@ function InventoryDashboardView({
                       </button>
                     )}
                     <button 
-                      onClick={() => onExportExcel(purchaseItems, 'Compra')}
-                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-blue/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-blue uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10"
+                      onClick={() => {
+                        if (purchaseItems.length === 0) {
+                          toast.warning('Adicione itens à lista de compras antes de exportar.');
+                          return;
+                        }
+                        onExportExcel(purchaseItems, 'Compra');
+                        recordOrderHistory('Compra', 'Excel', purchaseItems);
+                        toast.success(`Pedido de compra (${purchaseItems.length} itens) exportado em Excel e salvo no histórico!`);
+                      }}
+                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-blue/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-blue uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10 cursor-pointer"
                     >
                       <FileSpreadsheet className="w-4 h-4" /> EXCEL
                     </button>
                     <button 
-                      onClick={() => onExportPDF(purchaseItems, 'Compra')}
-                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-red/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-red uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10"
+                      onClick={() => {
+                        if (purchaseItems.length === 0) {
+                          toast.warning('Adicione itens à lista de compras antes de exportar.');
+                          return;
+                        }
+                        onExportPDF(purchaseItems, 'Compra');
+                        recordOrderHistory('Compra', 'PDF', purchaseItems);
+                        toast.success(`Pedido de compra (${purchaseItems.length} itens) exportado em PDF e salvo no histórico!`);
+                      }}
+                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-red/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-red uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10 cursor-pointer"
                     >
                       <FileText className="w-4 h-4" /> PDF
                     </button>
                     <button 
                       onClick={onPrint}
-                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-purple/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-purple uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10"
+                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-purple/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-purple uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10 cursor-pointer"
                     >
                       <Printer className="w-4 h-4" /> IMPRIMIR
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowHistoryModal(true)}
+                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-blue/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-blue uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10 cursor-pointer"
+                    >
+                      <History className="w-4 h-4" /> HISTÓRICO
                     </button>
                     {purchaseItems.length > 0 && (
                       <button 
                         onClick={clearCartByMode}
-                        className="flex items-center gap-2 px-3 py-2 bg-brand-red/5 hover:bg-brand-red/20 rounded-xl text-[9px] font-black text-brand-red uppercase tracking-widest transition-all border border-brand-red/20 ml-1"
+                        className="flex items-center gap-2 px-3 py-2 bg-brand-red/5 hover:bg-brand-red/20 rounded-xl text-[9px] font-black text-brand-red uppercase tracking-widest transition-all border border-brand-red/20 ml-1 cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4" /> Limpar Todos
                       </button>
@@ -2610,6 +3093,46 @@ function InventoryDashboardView({
                   </div>
                 )}
 
+                {/* Alternador de Visualização: Por Fornecedor e Filial vs Consolidado por Fornecedor */}
+                {purchaseItems.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-3 border-b border-brand-border/30">
+                    <div className="inline-flex p-1 rounded-xl bg-brand-bg/70 dark:bg-black/40 border border-brand-border dark:border-white/10 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setPurchaseViewMode('by_branch')}
+                        className={`px-3.5 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer ${
+                          purchaseViewMode === 'by_branch'
+                            ? 'bg-brand-red text-white shadow-sm'
+                            : 'text-brand-text-secondary hover:text-brand-text-primary'
+                        }`}
+                      >
+                        <Building2 className="w-3.5 h-3.5" />
+                        Por Fornecedor e Filial
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPurchaseViewMode('consolidated')}
+                        className={`px-3.5 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer ${
+                          purchaseViewMode === 'consolidated'
+                            ? 'bg-brand-blue text-white shadow-sm'
+                            : 'text-brand-text-secondary hover:text-brand-text-primary'
+                        }`}
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                        Consolidado por Fornecedor
+                        {consolidatedPurchasesByVendor.reduce((acc, v) => acc + v.multiBranchCount, 0) > 0 && (
+                          <span className={`px-1.5 py-0.2 rounded font-mono text-[8px] ${purchaseViewMode === 'consolidated' ? 'bg-white/20 text-white' : 'bg-brand-blue/15 text-brand-blue'}`}>
+                            {consolidatedPurchasesByVendor.reduce((acc, v) => acc + v.multiBranchCount, 0)} multi-filial
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                    <div className="text-[9px] font-bold text-brand-text-secondary uppercase tracking-wider">
+                      {consolidatedPurchasesByVendor.length} {consolidatedPurchasesByVendor.length === 1 ? 'fornecedor' : 'fornecedores'} • Rascunho salvo automaticamente
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex-1 overflow-auto max-h-[600px] space-y-6 pr-2 custom-scrollbar">
                   {Object.keys(groupedPurchases).length === 0 ? (
                     <div className="h-[400px] flex flex-col items-center justify-center p-10 text-center opacity-40">
@@ -2617,15 +3140,103 @@ function InventoryDashboardView({
                       <p className="text-sm font-black uppercase tracking-widest">Nenhuma compra adicionada</p>
                       <p className="text-[10px] mt-2 max-w-[250px]">Adicione itens na aba operacional ou use a inteligência para reposição.</p>
                     </div>
+                  ) : purchaseViewMode === 'consolidated' ? (
+                    consolidatedPurchasesByVendor.map((vendorGroup) => (
+                      <div key={vendorGroup.vendor} className="bg-white dark:bg-brand-card border border-brand-border/40 dark:border-white/10 rounded-3xl overflow-hidden hover:border-brand-blue/40 transition-all shadow-sm">
+                        <div className="px-6 py-3.5 bg-brand-blue/5 border-b border-brand-border/30 flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-3">
+                            <div className="w-8 h-8 bg-brand-blue/10 rounded-xl flex items-center justify-center border border-brand-blue/20 shadow-sm">
+                              <Factory className="w-4 h-4 text-brand-blue" />
+                            </div>
+                            <div>
+                              <h4 className="text-[11px] font-black text-brand-text-primary uppercase tracking-tight">Fornecedor: {vendorGroup.vendor}</h4>
+                              <p className="text-[9px] text-brand-text-secondary font-bold opacity-70 uppercase">
+                                {vendorGroup.uniqueSkus} {vendorGroup.uniqueSkus === 1 ? 'SKU único' : 'SKUs únicos'} • {vendorGroup.totalUnits.toLocaleString('pt-BR')} un. totais
+                                {vendorGroup.multiBranchCount > 0 ? ` • ${vendorGroup.multiBranchCount} unificado${vendorGroup.multiBranchCount === 1 ? '' : 's'} entre filiais` : ''}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {vendorGroup.totalCost > 0 && (
+                              <span className="px-3 py-1 rounded-lg bg-brand-blue/10 border border-brand-blue/20 text-brand-blue text-[10px] font-black font-mono">
+                                {formatFullCurrency(vendorGroup.totalCost)}
+                              </span>
+                            )}
+                            <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[8px] font-black uppercase tracking-widest">
+                              Consolidado
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="p-4 overflow-x-auto">
+                          <table className="w-full text-left border-collapse">
+                            <thead>
+                              <tr className="bg-black/[0.02] dark:bg-white/[0.02]">
+                                <th className="px-4 py-2 text-[8px] font-black uppercase tracking-widest text-brand-text-secondary border-b border-brand-border/10">Código / Produto</th>
+                                <th className="px-4 py-2 text-[8px] font-black uppercase tracking-widest text-brand-text-secondary border-b border-brand-border/10 text-center font-mono">Qtd. Consolidada</th>
+                                <th className="px-4 py-2 text-[8px] font-black uppercase tracking-widest text-brand-text-secondary border-b border-brand-border/10">Rateio por Filial</th>
+                                <th className="px-4 py-2 text-[8px] font-black uppercase tracking-widest text-brand-text-secondary border-b border-brand-border/10 text-right font-mono">Valor Estimado</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-brand-border/20 dark:divide-white/5">
+                              {vendorGroup.items.map((sku) => (
+                                <tr key={sku.cod} className={`hover:bg-brand-hover/40 transition-colors ${sku.isMultiBranch ? 'bg-brand-blue/[0.02]' : ''}`}>
+                                  <td className="px-4 py-3">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="text-[9px] font-mono font-black text-brand-blue">#{sku.cod}</span>
+                                      {sku.num_cat_fab && (
+                                        <span className="px-1.5 py-0.2 rounded bg-brand-blue/10 text-brand-blue border border-brand-blue/20 text-[8px] font-mono font-bold">
+                                          Fab: {sku.num_cat_fab}
+                                        </span>
+                                      )}
+                                      {sku.isMultiBranch && (
+                                        <span className="px-1.5 py-0.2 rounded bg-brand-purple/15 text-brand-purple border border-brand-purple/30 text-[7px] font-black uppercase">
+                                          Multi-filial ({sku.branches.length})
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] font-black text-brand-text-primary uppercase mt-0.5">{sku.desc}</div>
+                                  </td>
+                                  <td className="px-4 py-3 text-center">
+                                    <span className="px-2.5 py-1 rounded-lg bg-brand-red/10 text-brand-red border border-brand-red/20 font-mono font-black text-[12px]">
+                                      {sku.totalQty.toLocaleString('pt-BR')}
+                                    </span>
+                                    <div className="text-[8px] font-mono text-brand-text-secondary opacity-50 uppercase mt-0.5">{sku.un}</div>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {sku.branches.map((b) => (
+                                        <span
+                                          key={b.branch}
+                                          className="px-2 py-0.5 rounded-md bg-brand-bg dark:bg-black/40 border border-brand-border/50 dark:border-white/10 text-[9px] font-black text-brand-text-primary uppercase font-mono"
+                                        >
+                                          {b.branch}: <span className="text-brand-blue">{b.qty.toLocaleString('pt-BR')}</span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3 text-right font-mono font-black text-[11px] text-brand-text-primary">
+                                    {sku.totalEstimatedCost > 0 ? formatFullCurrency(sku.totalEstimatedCost) : '—'}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    ))
                   ) : (
                     (Object.entries(groupedPurchases) as [string, Record<string, any[]>][]).map(([vendor, branchMap]) => {
-                      const totalVendorItems = Object.values(branchMap).reduce((acc, items) => acc + items.length, 0);
+                      const allVendorItems = Object.values(branchMap).flat();
+                      const totalVendorItems = allVendorItems.length;
+                      const totalVendorUnits = allVendorItems.reduce((acc, it: any) => acc + Number(it.desiredQty || 1), 0);
+                      const totalVendorCost = allVendorItems.reduce((acc, it: any) => acc + Number(it.desiredQty || 1) * getUnitCost(it), 0);
                       const branchCount = Object.keys(branchMap).length;
 
                       return (
                         <div key={vendor} className="bg-white dark:bg-brand-card border border-brand-border/40 dark:border-white/10 rounded-3xl overflow-hidden hover:border-brand-red/30 transition-all shadow-sm">
                           {/* Vendor Header */}
-                          <div className="px-6 py-3.5 bg-brand-red/5 border-b border-brand-border/30 flex items-center justify-between">
+                          <div className="px-6 py-3.5 bg-brand-red/5 border-b border-brand-border/30 flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-3">
                               <div className="w-8 h-8 bg-brand-red/10 rounded-xl flex items-center justify-center border border-brand-red/20 shadow-sm">
                                 <Factory className="w-4 h-4 text-brand-red" />
@@ -2633,12 +3244,19 @@ function InventoryDashboardView({
                               <div>
                                 <h4 className="text-[11px] font-black text-brand-text-primary uppercase tracking-tight">Fornecedor: {vendor}</h4>
                                 <p className="text-[9px] text-brand-text-secondary font-bold opacity-60 uppercase">
-                                  {totalVendorItems} {totalVendorItems === 1 ? 'item' : 'itens'} para pedido • {branchCount} {branchCount === 1 ? 'filial' : 'filiais'}
+                                  {totalVendorItems} {totalVendorItems === 1 ? 'item' : 'itens'} • {totalVendorUnits.toLocaleString('pt-BR')} un. totais • {branchCount} {branchCount === 1 ? 'filial' : 'filiais'}
                                 </p>
                               </div>
                             </div>
-                            <div className="px-2.5 py-1 rounded-lg bg-brand-red/10 border border-brand-red/20 text-brand-red text-[8px] font-black uppercase tracking-widest">
-                              Pendente
+                            <div className="flex items-center gap-2">
+                              {totalVendorCost > 0 && (
+                                <span className="px-2.5 py-1 rounded-lg bg-brand-blue/10 border border-brand-blue/20 text-brand-blue text-[9px] font-black font-mono">
+                                  {formatFullCurrency(totalVendorCost)}
+                                </span>
+                              )}
+                              <div className="px-2.5 py-1 rounded-lg bg-brand-red/10 border border-brand-red/20 text-brand-red text-[8px] font-black uppercase tracking-widest">
+                                Pendente
+                              </div>
                             </div>
                           </div>
                           
@@ -2755,29 +3373,52 @@ function InventoryDashboardView({
                       <p className="text-[10px] text-brand-text-secondary font-black uppercase tracking-widest opacity-60">Equilíbrio de estoque entre unidades</p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button 
-                      onClick={() => onExportExcel(transferItems, 'Transferencia')}
-                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-blue/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-blue uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10"
+                      onClick={() => {
+                        if (transferItems.length === 0) {
+                          toast.warning('Adicione transferências antes de exportar.');
+                          return;
+                        }
+                        onExportExcel(transferItems, 'Transferencia');
+                        recordOrderHistory('Transferencia', 'Excel', transferItems);
+                        toast.success(`Transferências (${transferItems.length} itens) exportadas em Excel e salvas no histórico!`);
+                      }}
+                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-blue/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-blue uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10 cursor-pointer"
                     >
                       <FileSpreadsheet className="w-4 h-4" /> EXCEL
                     </button>
                     <button 
-                      onClick={() => onExportPDF(transferItems, 'Transferencia')}
-                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-red/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-red uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10"
+                      onClick={() => {
+                        if (transferItems.length === 0) {
+                          toast.warning('Adicione transferências antes de exportar.');
+                          return;
+                        }
+                        onExportPDF(transferItems, 'Transferencia');
+                        recordOrderHistory('Transferencia', 'PDF', transferItems);
+                        toast.success(`Transferências (${transferItems.length} itens) exportadas em PDF e salvas no histórico!`);
+                      }}
+                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-red/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-red uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10 cursor-pointer"
                     >
                       <FileText className="w-4 h-4" /> PDF
                     </button>
                     <button 
                       onClick={onPrint}
-                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-purple/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-purple uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10"
+                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-purple/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-purple uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10 cursor-pointer"
                     >
                       <Printer className="w-4 h-4" /> IMPRIMIR
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowHistoryModal(true)}
+                      className="flex items-center gap-2 px-3 py-2 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-brand-green/10 rounded-xl text-[9px] font-black text-brand-text-secondary hover:text-brand-green uppercase tracking-widest transition-all border border-brand-border/30 dark:border-white/10 cursor-pointer"
+                    >
+                      <History className="w-4 h-4" /> HISTÓRICO
                     </button>
                     {transferItems.length > 0 && (
                       <button 
                         onClick={clearCartByMode}
-                        className="flex items-center gap-2 px-3 py-2 bg-brand-red/5 hover:bg-brand-red/20 rounded-xl text-[9px] font-black text-brand-red uppercase tracking-widest transition-all border border-brand-red/20 ml-2"
+                        className="flex items-center gap-2 px-3 py-2 bg-brand-red/5 hover:bg-brand-red/20 rounded-xl text-[9px] font-black text-brand-red uppercase tracking-widest transition-all border border-brand-red/20 ml-2 cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4" /> Limpar Todos
                       </button>
@@ -3253,7 +3894,7 @@ function InventoryDashboardView({
                           }`}
                           title="Carregar todos os itens com rolagem virtualizada contínua"
                         >
-                          <Sparkles className="w-3 h-3" /> Todas ({predictions.length.toLocaleString()})
+                          <Sparkles className="w-3 h-3" /> Todas ({processedPredictions.length.toLocaleString()})
                         </button>
                       </div>
 
@@ -3276,39 +3917,39 @@ function InventoryDashboardView({
                     <table className="w-full text-left text-xs border-separate border-spacing-0">
                       <thead className="sticky top-0 z-20 bg-brand-container shadow-xs">
                         <tr className="bg-black/5 dark:bg-white/5">
-                          <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Cód</th>
-                          <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Item / Descrição</th>
+                          <th onClick={() => toggleSort('cod')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Cód{renderSortIcon('cod')}</th>
+                          <th onClick={() => toggleSort('desc')} className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Item / Descrição{renderSortIcon('desc')}</th>
                           {filters.criterio === 'TRANSFERENCIA' ? (
                             <>
                               <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Filial Origem</th>
                               <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Saldo Origem</th>
                               <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Filial Destino</th>
                               <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Saldo Destino</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Qtd. Recomendada</th>
+                              <th onClick={() => toggleSort('recommendedTransferQty')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Qtd. Recomendada{renderSortIcon('recommendedTransferQty')}</th>
                               <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Qtd. Desejada</th>
                               <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Status / Justificativa</th>
                             </>
                           ) : filters.criterio === 'COMPRA' ? (
                             <>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Filial</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Saldo</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Mvto 12M</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Méd. Mes</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Curva</th>
+                              <th onClick={() => toggleSort('filial')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Filial{renderSortIcon('filial')}</th>
+                              <th onClick={() => toggleSort('saldo')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Saldo{renderSortIcon('saldo')}</th>
+                              <th onClick={() => toggleSort('total_mov')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Mvto 12M{renderSortIcon('total_mov')}</th>
+                              <th onClick={() => toggleSort('media')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Méd. Mes{renderSortIcon('media')}</th>
+                              <th onClick={() => toggleSort('curva')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Curva{renderSortIcon('curva')}</th>
                               <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Status</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Qtd. Sugerida Compra</th>
+                              <th onClick={() => toggleSort('suggestedPurchase')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Qtd. Sugerida Compra{renderSortIcon('suggestedPurchase')}</th>
                               <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Qtd. Desejada</th>
                               <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Status / Justificativa</th>
                             </>
                           ) : (
                             <>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Filial</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Saldo</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Mvto 12M</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Méd. Mes</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Curva</th>
+                              <th onClick={() => toggleSort('filial')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Filial{renderSortIcon('filial')}</th>
+                              <th onClick={() => toggleSort('saldo')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Saldo{renderSortIcon('saldo')}</th>
+                              <th onClick={() => toggleSort('total_mov')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Mvto 12M{renderSortIcon('total_mov')}</th>
+                              <th onClick={() => toggleSort('media')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Méd. Mes{renderSortIcon('media')}</th>
+                              <th onClick={() => toggleSort('curva')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Curva{renderSortIcon('curva')}</th>
                               <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Status</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Disponível Tranf.</th>
+                              <th onClick={() => toggleSort('transferBalance')} className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container cursor-pointer hover:text-brand-blue select-none whitespace-nowrap">Disponível Tranf.{renderSortIcon('transferBalance')}</th>
                               <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Qtd. Desejada</th>
                               <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Onde Encontrar / Seleção</th>
                             </>
@@ -3343,6 +3984,8 @@ function InventoryDashboardView({
                           // Clean filial name
                           const cleanFilial = cleanFilialName(r.filial);
                           const transferInfo = getTransferFiliais(r);
+                          const rowKey = `${r.cod}-${r.filial}`;
+                          const recentBadge = recentOrderedSkuMap.get(rowKey);
 
                           // Get transfer options (excluding current filial)
                           const others = (transferableMap[r.cod] || [])
@@ -3354,13 +3997,21 @@ function InventoryDashboardView({
                             <tr 
                               key={`${r.cod}-${r.filial}-${idx}`} 
                               onClick={() => setSelectedItem(r)}
-                              className="hover:bg-brand-blue/[0.03] transition-all cursor-pointer group"
+                              className="hover:bg-brand-blue/[0.03] transition-colors cursor-pointer group"
                             >
                                 <td className="px-4 py-3">
                                   <div className="text-[10px] font-black text-brand-blue font-mono">#{r.cod}</div>
                                 </td>
                                 <td className="px-6 py-3">
                                   <div className="text-[11px] font-black text-brand-text-primary group-hover:text-brand-blue transition-colors break-words select-all" title={r.desc}>{r.desc}</div>
+                                  {recentBadge && (
+                                    <span
+                                      className="inline-block mt-1 px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[8px] font-black uppercase tracking-wider"
+                                      title={`Já incluído em ${recentBadge.type === 'Compra' ? 'Compra' : 'Transferência'} (${recentBadge.qty} un.)`}
+                                    >
+                                      {recentBadge.daysAgo === 0 ? 'Pedido hoje' : `Pedido há ${recentBadge.daysAgo}d`}
+                                    </span>
+                                  )}
                                 </td>
                                 {filters.criterio === 'TRANSFERENCIA' ? (
                                   <>
@@ -3583,12 +4234,12 @@ function InventoryDashboardView({
                     {pageSize === 'all' ? (
                       <span className="flex items-center gap-1.5 text-brand-purple">
                         <Sparkles className="w-3.5 h-3.5" />
-                        TODOS OS {predictions.length.toLocaleString()} SKUs EM ROLAGEM VIRTUALIZADA (SEM PAGINAÇÃO)
+                        TODOS OS {processedPredictions.length.toLocaleString()} SKUs EM ROLAGEM VIRTUALIZADA (SEM PAGINAÇÃO)
                       </span>
                     ) : (
                       <>
-                        PÁGINA {page + 1} DE {Math.max(1, totalPages)}
-                        <span className="mx-3 opacity-20">|</span> {filteredData.filtered.length.toLocaleString()} SKUs INDEXADOS ({actionFilteredData.length} NESTA PÁGINA)
+                        PÁGINA {page + 1} DE {Math.max(1, effectiveTotalPages)}
+                        <span className="mx-3 opacity-20">|</span> {processedPredictions.length.toLocaleString()} SKUs EXIBIDOS ({actionFilteredData.length} NESTA PÁGINA)
                       </>
                     )}
                   </div>
@@ -3621,7 +4272,7 @@ function InventoryDashboardView({
                       </div>
                     </button>
                     <button 
-                      disabled={page >= totalPages - 1}
+                      disabled={page >= effectiveTotalPages - 1}
                       onClick={() => setPage(p => p + 1)}
                       className="px-6 py-2.5 rounded-xl border border-brand-border/30 dark:border-white/10 hover:border-brand-blue hover:text-brand-blue transition-all uppercase font-black text-[9px] tracking-widest bg-black/[0.03] dark:bg-white/[0.04] group shadow-sm disabled:opacity-30 overflow-hidden relative"
                     >
@@ -4141,13 +4792,11 @@ function Dashboard() {
       let mergedData: DashboardData | null = null;
 
       for (const file of files) {
-        // Simulate steps for UI polish
-        for (let i = 0; i < steps.length; i++) {
-          setProcessingStep(i);
-          await new Promise(r => setTimeout(r, 200));
-        }
-
-        const result = await processFile(file, appMode);
+        setProcessingStep(0);
+        const result = await processFileInBackground(file, appMode, (step) => {
+          setProcessingStep(Math.min(step, steps.length - 1));
+        });
+        setProcessingStep(steps.length - 1);
         
         if (!mergedData) {
           mergedData = result;

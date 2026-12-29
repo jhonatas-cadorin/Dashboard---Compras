@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState } from 'react';
 import { User, onAuthStateChanged, signInWithPopup, signOut, GoogleAuthProvider } from 'firebase/auth';
 import { auth, googleProvider, db } from './firebase';
 import { doc, getDoc, setDoc, serverTimestamp, collection, getDocs, query, limit, runTransaction, where } from 'firebase/firestore';
+import { useToast } from '../components/Toast';
 
 interface UserProfile {
   uid: string;
@@ -28,6 +29,7 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const toast = useToast();
   const [user, setUser] = useState<any>(() => {
     // Default to guest Admin Master to bypass any login screens/domain errors instantly
     const guestUser = {
@@ -187,7 +189,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 setGoogleAccessToken(null);
                 localStorage.removeItem('cortex-google-user');
                 localStorage.removeItem('cortex-user-profile');
-                alert("Acesso restrito: Login via Google é de uso exclusivo do Admin Master. Demais usuários devem acessar utilizando E-mail e Senha.");
+                toast.warning("Acesso restrito: Login via Google é de uso exclusivo do Admin Master. Demais usuários devem acessar utilizando E-mail e Senha.");
               } else {
                 setUser(firebaseUser);
                 setProfile(pData);
@@ -205,7 +207,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setProfile(null);
               localStorage.removeItem('cortex-google-user');
               localStorage.removeItem('cortex-user-profile');
-              alert("Acesso restrito: Usuário não cadastrado.");
+              toast.error("Acesso restrito: Usuário não cadastrado.");
             }
           }
         } catch (error) {
@@ -235,7 +237,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setProfile(null);
             localStorage.removeItem('cortex-google-user');
             localStorage.removeItem('cortex-user-profile');
-            alert("Acesso offline indisponível para este usuário.");
+            toast.error("Acesso offline indisponível para este usuário.");
           }
         }
       } else {

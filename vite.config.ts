@@ -6,6 +6,9 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   return {
     plugins: [react(), tailwindcss()],
+    worker: {
+      format: 'es',
+    },
     build: {
       outDir: 'dist',
       assetsDir: 'assets',
