@@ -150,9 +150,13 @@ import {
   isSameRegion,
   getUnitCost,
   getReservationKey,
+  getInventoryByCodMap,
+  EMPTY_SWEEP_SUMMARY,
   DonorBranchOption,
   PurchaseSweepCandidate,
 } from './utils/transferIntelligence';
+
+const PT_COLLATOR = new Intl.Collator('pt-BR', { sensitivity: 'base' });
 
 const GOOGLE_DRIVE_FILE_ID = "1hS4LpPqSavyxsK_B1PBiCxMcKnpNYyIT";
 const CSV_URL = `https://drive.google.com/uc?export=download&id=${GOOGLE_DRIVE_FILE_ID}`;
@@ -707,9 +711,14 @@ async function carregarPlanilha(): Promise<DashboardData | null> {
   }
 }
 
+const branchIdCache = new Map<string, string>();
 const getBranchId = (name: string) => {
   if (!name) return 'GERAL';
-  return cleanFilialName(name).toUpperCase();
+  const cached = branchIdCache.get(name);
+  if (cached !== undefined) return cached;
+  const id = cleanFilialName(name).toUpperCase();
+  branchIdCache.set(name, id);
+  return id;
 };
 
 type Screen = 'selection' | 'upload' | 'processing' | 'dashboard' | 'error';
@@ -794,15 +803,9 @@ function InventoryDashboardView({
     return letter;
   };
 
-  const chartColors = useMemo(() => ({
-    grid: theme === 'dark' ? "rgba(148, 163, 184, 0.14)" : "rgba(0,0,0,0.08)",
-    text: theme === 'dark' ? "#cbd5e1" : "#334155",
-    tooltipBg: theme === 'dark' ? "#0f172a" : "#ffffff",
-    tooltipText: theme === 'dark' ? "#f8fafc" : "#0f172a"
-  }), [theme]);
   const [pageSize, setPageSize] = useState<number | 'all'>(80);
 
-  const transferableMap = filteredData?.inventory?.transferableMap || {};
+  const transferableMap = filteredData?.transferableMap || filteredData?.inventory?.transferableMap || {};
 
   const getTransferFiliais = useCallback((r: any) => {
     const isSaida = r.transferDirection === 'SAIDA';
@@ -818,10 +821,10 @@ function InventoryDashboardView({
     return { originRaw, destRaw, originName, destName, originSaldo, destSaldo };
   }, []);
   
-  // Reset page when filters change
+  // Reset page only when individual filter values actually change
   useEffect(() => {
     setPage(0);
-  }, [filters]);
+  }, [filters.filial, filters.group, filters.fab, filters.criterio, filters.search, filters.abc]);
 
   if (!filteredData) {
     return (
@@ -866,63 +869,9 @@ function InventoryDashboardView({
     lowMovCount
   } = metrics;
 
-  // Insights Logic
-  const insights = useMemo(() => {
-    const list: { type: 'critical' | 'warn' | 'info' | 'success', text: string }[] = [];
-    
-    // Critical Concentration
-    if (stockoutHighABC > 0) {
-      list.push({ type: 'critical', text: `${stockoutHighABC} SKUs de curva A estão em ruptura crítica.` });
-    }
+  const [viewMode, setViewModeInternal] = useState<'standard' | 'predictive' | 'purchases' | 'transfers'>('standard');
 
-    // Branch risk (we can use filteredData.metrics.filialAgg but wait, App calculated it)
-    const stockoutByFilial = filialAgg; // simplified
-    const topRisk = Object.entries(stockoutByFilial).sort((a, b) => (b[1] as number) - (a[1] as number))[0];
-    if (topRisk) {
-        // list.push({ type: 'warn', text: `Risco Concentrado: ${cleanFilialName(topRisk[0])} detém maior volume em estoque.` });
-    }
-
-    // Capital Imobilizado
-    if (totalSemGiroValue > 0) {
-      list.push({ type: 'warn', text: `Capital Imobilizado: ${formatCurrency(totalSemGiroValue)} em itens sem giro há > 12 meses.` });
-    }
-    
-    // Efficiency
-    const healthyCount = totalItemsCount - (itemsInStockoutCount + excessCount + semGiroCount);
-    const efficiency = (totalItemsCount > 0 ? (healthyCount / totalItemsCount) * 100 : 0).toFixed(1);
-    list.push({ type: 'info', text: `Eficiência de Estoque: ${efficiency}% da base operando em níveis saudáveis.` });
-
-    return list;
-  }, [metrics]);
-
-  const monthlyData = useMemo(() => {
-    const months = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
-    return months.map((name, i) => {
-      const value = filteredData.filtered.reduce((acc: number, r: any) => acc + (r.meses[i] || 0), 0);
-      return {
-        name,
-        value,
-        average: totalItemsCount > 0 ? (totalMov / 12) : 0
-      };
-    });
-  }, [filteredData.filtered, totalMov, totalItemsCount]);
-
-  const topGrupos = useMemo(() => {
-    const agg: Record<string, number> = {};
-    filteredData.filtered.forEach((r: any) => {
-      agg[r.grupo] = (agg[r.grupo] || 0) + r.total_mov;
-    });
-    return Object.entries(agg)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 10)
-      .map(([name, value]) => ({ name, value }));
-  }, [filteredData.filtered]);
-
-  const COLORS = ['#8b5cf6', '#6366f1', '#06b6d4', '#10b981', '#f59e0b', '#ef4444'];
-
-  const [viewMode, setViewModeInternal] = useState<'standard' | 'predictive' | 'strategic' | 'purchases' | 'transfers'>('standard');
-
-  const setViewMode = (mode: 'standard' | 'predictive' | 'strategic' | 'purchases' | 'transfers') => {
+  const setViewMode = (mode: 'standard' | 'predictive' | 'purchases' | 'transfers') => {
     setViewModeInternal(mode);
     if (setActiveModule) {
       if (mode === 'standard') setActiveModule('dashboard');
@@ -944,20 +893,15 @@ function InventoryDashboardView({
     }
   }, [activeModule]);
 
+  // filteredData.filtered is already sorted via PT_COLLATOR (and search score when searching)
   const predictions = useMemo(() => {
     const base = filteredData?.filtered || [];
-    let list = base;
     if (viewMode === 'predictive') {
-      list = base.filter((r: any) => {
-        const act = (['RUPTURA', 'REPOSIÇÃO'].includes(r.statusSignal) || (r.suggestedPurchase > 0 && r.statusSignal === 'SAUDÁVEL')) && r.total_mov > 0;
-        return act;
-      });
+      return base.filter((r: any) =>
+        (['RUPTURA', 'REPOSIÇÃO'].includes(r.statusSignal) || (r.suggestedPurchase > 0 && r.statusSignal === 'SAUDÁVEL')) && r.total_mov > 0
+      );
     }
-    return [...list].sort((a: any, b: any) => {
-      const descA = a.desc || '';
-      const descB = b.desc || '';
-      return descA.localeCompare(descB, 'pt-BR', { sensitivity: 'base' });
-    });
+    return base;
   }, [filteredData?.filtered, viewMode]);
 
   const perPage = pageSize === 'all' ? (predictions.length || 1) : pageSize;
@@ -967,33 +911,8 @@ function InventoryDashboardView({
   }, [predictions, page, pageSize]);
   const totalPages = pageSize === 'all' ? 1 : Math.max(1, Math.ceil(predictions.length / pageSize));
 
-  const maxTotalMov = useMemo(() => {
-    if (predictions.length === 0) return 1;
-    let max = 0;
-    for (const r of predictions) {
-      if (r.total_mov > max) max = r.total_mov;
-    }
-    return Math.max(max, 1);
-  }, [predictions]);
-
   // Predictive Logic
   const currentMonthIdx = filteredData.currentMonthIdx || 0;
-
-  const predictiveInsights = useMemo(() => {
-    const list: string[] = [];
-    if (predictions.length > 0) {
-      list.push(`Analisando ${predictions.length.toLocaleString()} itens filtrados.`);
-    }
-    const totalSuggestedQty = predictions.reduce((acc: number, r: any) => acc + r.suggestedPurchase, 0);
-    const criticalRuptureCount = predictions.filter((r: any) => r.statusSignal === 'RUPTURA').length;
-
-    if (criticalRuptureCount > 0) list.push(`${criticalRuptureCount} itens com alto risco de ruptura nos próximos 30 dias.`);
-    if (totalSuggestedQty > 0) list.push(`Total de ${totalSuggestedQty.toLocaleString()} unidades sugeridas para reposição.`);
-
-    return list;
-  }, [predictions]);
-
-  const totalFilialSaldo = useMemo(() => Object.values(filialAgg).reduce((a: number, b: number) => a + (b as number), 0), [filialAgg]);
   
   const [localViewType, setLocalViewType] = useState<'grid' | 'table'>('table');
   const viewType = propViewType !== undefined ? propViewType : localViewType;
@@ -1268,9 +1187,19 @@ function InventoryDashboardView({
     }
   }, [transferSelection]);
 
-  const isItemInCart = useCallback((cod: string, filial: string) => {
-    return `${cod}-${filial}` in cartItems || Object.keys(cartItems).some(k => k.startsWith(`${cod}-${filial}-`));
+  const cartItemKeySet = useMemo(() => {
+    const set = new Set<string>();
+    (Object.values(cartItems) as { item: any; qty: number; sourceFilial?: string; reason?: string }[]).forEach((entry) => {
+      if (entry?.item) {
+        set.add(`${entry.item.cod}-${entry.item.filial}`);
+      }
+    });
+    return set;
   }, [cartItems]);
+
+  const isItemInCart = useCallback((cod: string, filial: string) => {
+    return cartItemKeySet.has(`${cod}-${filial}`);
+  }, [cartItemKeySet]);
 
   const allBranches = useMemo(() => {
     if (!data?.inventoryRecords) return [];
@@ -1283,7 +1212,7 @@ function InventoryDashboardView({
       }
     });
     return Array.from(map.entries()).map(([code, fullName]) => ({ code, fullName }));
-  }, [data]);
+  }, [data?.inventoryRecords]);
 
   const transferToNucleus = (item: any, qty: number, destFilialCode: string) => {
     if (!destFilialCode) return;
@@ -1293,9 +1222,10 @@ function InventoryDashboardView({
       return;
     }
 
-    // Encontrar o registro de inventário para a filial de destino ou construir um
-    const destRecord = (data?.inventoryRecords || []).find(
-      (ir: any) => ir.cod === item.cod && ir.filial.split(' - ')[0].trim() === destFilialCode
+    // Encontrar o registro de inventário para a filial de destino via índice O(1)
+    const skuRecords = getInventoryByCodMap(data?.inventoryRecords || []).get(item.cod) || [];
+    const destRecord = skuRecords.find(
+      (ir: any) => ir.filial.split(' - ')[0].trim() === destFilialCode
     ) || {
       ...item,
       filial: `${destFilialCode} - NÚCLEO`,
@@ -1624,9 +1554,11 @@ function InventoryDashboardView({
       desiredQty: value.qty, 
       originReason: value.reason,
       cartKey: key 
-    })).sort((a: any, b: any) => (a.desc || '').localeCompare(b.desc || '', 'pt-BR', { sensitivity: 'base' }));
+    })).sort((a: any, b: any) => PT_COLLATOR.compare(a.desc || '', b.desc || ''));
 
-    const tItems = itemsInCart.filter(([key, value]) => {
+    const invByCod = getInventoryByCodMap(data?.inventoryRecords || []);
+
+    const tItems = itemsInCart.filter(([, value]) => {
       if (!value || !value.item) return false;
       const myFilial = getBranchId(value.item.filial);
       const srcFilial = value.sourceFilial ? getBranchId(value.sourceFilial) : myFilial;
@@ -1635,19 +1567,16 @@ function InventoryDashboardView({
       const destFilialId = getBranchId(value.item.filial);
       const chosenSource = value.sourceFilial || '?';
       const srcFilialId = getBranchId(chosenSource);
+      const chosenSourceClean = cleanFilialName(chosenSource);
+      const destFilialClean = cleanFilialName(value.item.filial);
+      const skuRecords = invByCod.get(value.item.cod) || [];
 
-      const srcRecord = (data?.inventoryRecords || []).find(
-        (ir: any) => ir.cod === value.item.cod && (
-          getBranchId(ir.filial) === srcFilialId ||
-          cleanFilialName(ir.filial) === cleanFilialName(chosenSource)
-        )
+      const srcRecord = skuRecords.find(
+        (ir: any) => getBranchId(ir.filial) === srcFilialId || cleanFilialName(ir.filial) === chosenSourceClean
       );
 
-      const destRecord = (data?.inventoryRecords || []).find(
-        (ir: any) => ir.cod === value.item.cod && (
-          getBranchId(ir.filial) === destFilialId ||
-          cleanFilialName(ir.filial) === cleanFilialName(value.item.filial)
-        )
+      const destRecord = skuRecords.find(
+        (ir: any) => getBranchId(ir.filial) === destFilialId || cleanFilialName(ir.filial) === destFilialClean
       );
 
       const realSourceSaldo = value.item.sourceSaldo ?? srcRecord?.saldo ?? 0;
@@ -1671,7 +1600,7 @@ function InventoryDashboardView({
         originReason: value.reason,
         cartKey: key
       };
-    }).sort((a: any, b: any) => (a.desc || '').localeCompare(b.desc || '', 'pt-BR', { sensitivity: 'base' }));
+    }).sort((a: any, b: any) => PT_COLLATOR.compare(a.desc || '', b.desc || ''));
     
     return { purchaseItems: pItems, transferItems: tItems };
   }, [cartItems, transferableMap, data?.inventoryRecords]);
@@ -1695,15 +1624,20 @@ function InventoryDashboardView({
     };
   }, [transferItems, purchaseItems]);
 
-  // Varredura automática pré-fechamento no carrinho de compras (mesma região SP x MG primeiro)
+  // Varredura automática pré-fechamento executada apenas na aba Compras ou modal de varredura
+  const shouldComputeSweep = (viewMode === 'purchases' || showPurchaseSweepModal) && purchaseItems.length > 0;
   const purchaseSweepSameRegion = useMemo(
-    () => analyzePurchaseCartSweep(purchaseItems, data?.inventoryRecords || [], cartItems, filterAno, false),
-    [purchaseItems, data?.inventoryRecords, cartItems, filterAno]
+    () => shouldComputeSweep
+      ? analyzePurchaseCartSweep(purchaseItems, data?.inventoryRecords || [], cartItems, filterAno, false)
+      : EMPTY_SWEEP_SUMMARY,
+    [shouldComputeSweep, purchaseItems, data?.inventoryRecords, cartItems, filterAno]
   );
 
   const purchaseSweepAllRegions = useMemo(
-    () => analyzePurchaseCartSweep(purchaseItems, data?.inventoryRecords || [], cartItems, filterAno, true),
-    [purchaseItems, data?.inventoryRecords, cartItems, filterAno]
+    () => shouldComputeSweep
+      ? analyzePurchaseCartSweep(purchaseItems, data?.inventoryRecords || [], cartItems, filterAno, true)
+      : EMPTY_SWEEP_SUMMARY,
+    [shouldComputeSweep, purchaseItems, data?.inventoryRecords, cartItems, filterAno]
   );
 
   const handleApplyPurchaseSweep = (selectedCandidates: PurchaseSweepCandidate[]) => {
@@ -1755,7 +1689,7 @@ function InventoryDashboardView({
       groups[dest].push(item);
     });
     Object.keys(groups).forEach(k => {
-      groups[k].sort((a: any, b: any) => (a.desc || '').localeCompare(b.desc || '', 'pt-BR', { sensitivity: 'base' }));
+      groups[k].sort((a: any, b: any) => PT_COLLATOR.compare(a.desc || '', b.desc || ''));
     });
     return groups;
   }, [transferItems]);
@@ -1772,7 +1706,7 @@ function InventoryDashboardView({
     Object.keys(groups).forEach(vendor => {
       Object.keys(groups[vendor]).forEach(branch => {
         groups[vendor][branch].sort((a: any, b: any) =>
-          (a.desc || '').localeCompare(b.desc || '', 'pt-BR', { sensitivity: 'base' })
+          PT_COLLATOR.compare(a.desc || '', b.desc || '')
         );
       });
     });
@@ -1850,21 +1784,18 @@ function InventoryDashboardView({
                 card.color === 'brand-text-secondary' ? 'text-brand-text-secondary' : 'text-brand-text-primary';
               
               return (
-                <motion.button
+                <button
                   key={card.id || 'all'}
-                  initial={{ opacity: 0, scale: 0.95 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  transition={{ delay: idx * 0.02 }}
                   onClick={() => setFilters.setCriterio(isActive ? '' : card.id)}
-                  className={`p-4 rounded-xl border-2 transition-all flex flex-col justify-between min-h-[110px] relative overflow-hidden group shadow-soft ${
+                  className={`p-4 rounded-xl border-2 transition-colors transition-shadow flex flex-col justify-between min-h-[110px] relative overflow-hidden group shadow-soft ${
                     isActive 
-                    ? 'bg-brand-card border-brand-blue/60 shadow-xl ring-4 ring-brand-blue/5 scale-[1.02] z-20' 
-                    : 'bg-brand-card dark:bg-brand-card/30 border-brand-border dark:border-white/5 hover:border-brand-blue/40 hover:bg-brand-hover hover:shadow-md'
+                    ? 'bg-brand-card border-brand-blue/60 shadow-xl ring-4 ring-brand-blue/5 z-20' 
+                    : 'bg-brand-card dark:bg-brand-card/60 border-brand-border dark:border-white/5 hover:border-brand-blue/40 hover:bg-brand-hover hover:shadow-md'
                   }`}
                 >
                   <div className="flex items-center justify-between w-full relative z-10">
                     <Icon className={`w-4 h-4 ${colorClass}`} />
-                    {isActive && <div className="w-1.5 h-1.5 rounded-full bg-brand-blue animate-pulse" />}
+                    {isActive && <div className="w-1.5 h-1.5 rounded-full bg-brand-blue" />}
                   </div>
                   
                   <div className="mt-3 relative z-10 text-left">
@@ -1875,7 +1806,7 @@ function InventoryDashboardView({
                       {card.label}
                     </div>
                   </div>
-                </motion.button>
+                </button>
               );
             })}
           </div>
@@ -1898,33 +1829,27 @@ function InventoryDashboardView({
                 const active = selectedFiliais.length === 0 || isSelected;
                 
                 return (
-                  <motion.div 
-                    whileHover={{ y: -4, scale: 1.05 }}
-                    whileTap={{ scale: 0.95 }}
+                  <div 
                     key={f} 
-                    initial={{ opacity: 0, y: 15 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ delay: idx * 0.01 }}
-                                        onClick={() => onToggleFilial(f)}
-                    className={`px-6 py-4 rounded-xl border-2 transition-all cursor-pointer group flex items-center justify-center min-w-[140px] max-w-[200px] flex-1 min-h-[70px] relative overflow-hidden backdrop-blur-xl shadow-soft ${
+                    onClick={() => onToggleFilial(f)}
+                    className={`px-6 py-4 rounded-xl border-2 transition-colors transition-transform duration-150 hover:-translate-y-0.5 active:scale-[0.98] cursor-pointer group flex items-center justify-center min-w-[140px] max-w-[200px] flex-1 min-h-[70px] relative overflow-hidden shadow-soft ${
                       isSelected 
-                      ? 'bg-brand-purple shadow-[0_20px_40px_rgba(168,85,247,0.4)] border-brand-purple ring-2 ring-white/10' 
-                      : 'bg-brand-bg/40 dark:bg-white/5 border-brand-border dark:border-white/10 hover:border-brand-purple/50 hover:bg-brand-hover hover:shadow-md'
+                      ? 'bg-brand-purple shadow-[0_12px_24px_rgba(168,85,247,0.35)] border-brand-purple ring-2 ring-white/10' 
+                      : 'bg-brand-card dark:bg-[#162033] border-brand-border dark:border-white/10 hover:border-brand-purple/50 hover:bg-brand-hover hover:shadow-md'
                     } ${!active ? 'opacity-30 grayscale' : 'opacity-100'}`}
                   >
                     <div className="relative z-10 text-center">
-                      <div className={`text-[12px] font-black tracking-tighter uppercase line-clamp-1 transition-all ${isSelected ? 'text-white' : 'text-brand-text-primary dark:text-brand-text-secondary dark:group-hover:text-white'}`}>
+                      <div className={`text-[12px] font-black tracking-tighter uppercase line-clamp-1 transition-colors ${isSelected ? 'text-white' : 'text-brand-text-primary dark:text-brand-text-secondary dark:group-hover:text-white'}`}>
                         {cleanFilialName(f).toUpperCase()}
                       </div>
                     </div>
 
                     {isSelected && (
-                      <motion.div 
-                        layoutId="glow-bg"
+                      <div 
                         className="absolute inset-0 bg-gradient-to-tr from-white/20 via-transparent to-transparent pointer-events-none" 
                       />
                     )}
-                  </motion.div>
+                  </div>
                 );
               })}
               </div>
@@ -1934,14 +1859,14 @@ function InventoryDashboardView({
 
 
         {/* Predictive Control Bar */}
-        <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-brand-container/30 border border-brand-border/20 p-3 rounded-[1.5rem] premium-shadow premium-glass">
+        <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-brand-container border border-brand-border p-3 rounded-[1.5rem] premium-shadow">
           <div className="flex items-center gap-4 w-full md:w-auto">
-            <div className="flex p-1 bg-brand-card dark:bg-black/60 rounded-xl border border-brand-border dark:border-white/5 backdrop-blur-md transition-colors w-full md:w-auto overflow-x-auto custom-scrollbar flex-nowrap gap-1 shadow-inner">
+            <div className="flex p-1 bg-brand-card dark:bg-black/50 rounded-xl border border-brand-border dark:border-white/5 transition-colors w-full md:w-auto overflow-x-auto custom-scrollbar flex-nowrap gap-1 shadow-inner">
               <button 
                 onClick={() => setViewMode('standard')}
-                className={`flex items-center gap-2 px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-[0.2em] transition-all shrink-0 ${
+                className={`flex items-center gap-2 px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-[0.2em] transition-colors shrink-0 ${
                   viewMode === 'standard' 
-                    ? 'bg-brand-blue text-white shadow-lg shadow-brand-blue/30 scale-[1.02] z-10' 
+                    ? 'bg-brand-blue text-white shadow-md shadow-brand-blue/25 z-10' 
                     : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/5'
                 }`}
               >
@@ -1950,9 +1875,9 @@ function InventoryDashboardView({
               </button>
               <button 
                 onClick={() => setViewMode('predictive')}
-                className={`flex items-center gap-2 px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-[0.2em] transition-all shrink-0 ${
+                className={`flex items-center gap-2 px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-[0.2em] transition-colors shrink-0 ${
                   viewMode === 'predictive' 
-                    ? 'bg-brand-purple text-white shadow-lg shadow-brand-purple/30 scale-[1.02] z-10' 
+                    ? 'bg-brand-purple text-white shadow-md shadow-brand-purple/25 z-10' 
                     : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/5'
                 }`}
               >
@@ -1961,9 +1886,9 @@ function InventoryDashboardView({
               </button>
               <button 
                 onClick={() => setViewMode('purchases')}
-                className={`flex items-center gap-2 px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-[0.2em] transition-all relative shrink-0 ${
+                className={`flex items-center gap-2 px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-[0.2em] transition-colors relative shrink-0 ${
                   viewMode === 'purchases' 
-                    ? 'bg-brand-red text-white shadow-lg shadow-brand-red/30 scale-[1.02] z-10' 
+                    ? 'bg-brand-red text-white shadow-md shadow-brand-red/25 z-10' 
                     : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/5'
                 }`}
               >
@@ -1977,9 +1902,9 @@ function InventoryDashboardView({
               </button>
               <button 
                 onClick={() => setViewMode('transfers')}
-                className={`flex items-center gap-2 px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-[0.2em] transition-all relative shrink-0 ${
+                className={`flex items-center gap-2 px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-[0.2em] transition-colors relative shrink-0 ${
                   viewMode === 'transfers' 
-                    ? 'bg-brand-green text-white shadow-lg shadow-brand-green/30 scale-[1.02] z-10' 
+                    ? 'bg-brand-green text-white shadow-md shadow-brand-green/25 z-10' 
                     : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/5'
                 }`}
               >
@@ -1991,17 +1916,6 @@ function InventoryDashboardView({
                   </span>
                 )}
               </button>
-              <button 
-                onClick={() => setViewMode('strategic')}
-                className={`flex items-center gap-2 px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-[0.2em] transition-all shrink-0 ${
-                  viewMode === 'strategic' 
-                    ? 'bg-brand-blue text-white shadow-lg shadow-brand-blue/30 scale-[1.02] z-10' 
-                    : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/5'
-                }`}
-              >
-                <BarChart3 className="w-3.5 h-3.5" />
-                KPIs Estratégicos
-              </button>
             </div>
           </div>
 
@@ -2010,8 +1924,8 @@ function InventoryDashboardView({
           </div>
         </div>
 
-      <div className="bg-brand-container/40 border border-brand-border/30 rounded-[2.5rem] overflow-hidden shadow-2xl relative premium-glass backdrop-blur-[40px]">
-        <div className="flex flex-col md:flex-row md:items-center justify-between px-8 py-6 gap-6 border-b border-brand-border bg-brand-card/10 backdrop-blur-3xl sticky top-0 z-[30]">
+      <div className="bg-brand-container border border-brand-border rounded-[2.5rem] overflow-hidden shadow-xl relative">
+        <div className="flex flex-col md:flex-row md:items-center justify-between px-8 py-6 gap-6 border-b border-brand-border bg-brand-container sticky top-0 z-[30]">
                 <div className="flex flex-wrap items-center gap-4">
                   {viewMode === 'standard' && (
                     <div className="flex items-center gap-3.5 bg-brand-blue/5 dark:bg-brand-blue/10 border border-brand-blue/10 dark:border-brand-blue/20 px-4 py-2 rounded-xl">
@@ -2054,7 +1968,7 @@ function InventoryDashboardView({
 
 
                   {(viewMode === 'standard' || viewMode === 'predictive') && (
-                    <div className="flex items-center gap-1.5 p-1 bg-brand-card dark:bg-black/60 rounded-2xl border border-brand-border dark:border-white/5 backdrop-blur-xl shadow-inner w-full md:w-auto overflow-x-auto custom-scrollbar flex-nowrap">
+                    <div className="flex items-center gap-1.5 p-1 bg-brand-card dark:bg-black/50 rounded-2xl border border-brand-border dark:border-white/5 shadow-inner w-full md:w-auto overflow-x-auto custom-scrollbar flex-nowrap">
                       {[
                         { id: '', label: 'Panorama Geral', icon: Layers, color: 'brand-blue' },
                         { id: 'COMPRA', label: 'Direcionados para Compra', icon: ShoppingCart, color: 'brand-red' },
@@ -2063,23 +1977,20 @@ function InventoryDashboardView({
                         <button
                           key={tab.id}
                           onClick={() => setFilters.setCriterio(tab.id)}
-                          className={`flex items-center gap-3 px-5 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all relative overflow-hidden group shrink-0 ${
+                          className={`flex items-center gap-3 px-5 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-colors relative overflow-hidden group shrink-0 ${
                             filters.criterio === tab.id 
                             ? `${
-                                tab.color === 'brand-blue' ? 'bg-brand-blue shadow-lg shadow-brand-blue/30' :
-                                tab.color === 'brand-red' ? 'bg-brand-red shadow-lg shadow-brand-red/30' :
-                                tab.color === 'brand-green' ? 'bg-brand-green shadow-lg shadow-brand-green/30' : 'bg-brand-blue'
-                              } text-white scale-[1.02] z-10` 
+                                tab.color === 'brand-blue' ? 'bg-brand-blue shadow-md shadow-brand-blue/25' :
+                                tab.color === 'brand-red' ? 'bg-brand-red shadow-md shadow-brand-red/25' :
+                                tab.color === 'brand-green' ? 'bg-brand-green shadow-md shadow-brand-green/25' : 'bg-brand-blue'
+                              } text-white z-10` 
                             : 'text-brand-text-secondary hover:text-brand-text-primary hover:bg-brand-hover dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/5'
                           }`}
                         >
-                          <tab.icon className={`w-4 h-4 ${filters.criterio === tab.id ? 'animate-pulse' : ''}`} />
+                          <tab.icon className="w-4 h-4" />
                           {tab.label}
                           {filters.criterio === tab.id && (
-                            <motion.div 
-                              layoutId="activeTabGlow"
-                              className="absolute inset-0 bg-white/10 pointer-events-none" 
-                            />
+                            <div className="absolute inset-0 bg-white/10 pointer-events-none" />
                           )}
                         </button>
                       ))}
@@ -2181,14 +2092,10 @@ function InventoryDashboardView({
                   const color = s === 'CRÍTICO' ? '#ef4444' : s === 'MÉDIO' ? '#f59e0b' : '#10b981';
                   
                   return (
-                    <motion.div 
-                      initial={{ opacity: 0, scale: 0.95 }}
-                      whileInView={{ opacity: 1, scale: 1 }}
-                      viewport={{ once: true }}
-                      transition={{ delay: (idx % 12) * 0.02 }}
+                    <div 
                       key={`${r.cod}-${r.filial}-${idx}`} 
                       onClick={() => setSelectedItem(r)}
-                      className="group relative bg-brand-card dark:bg-brand-card/30 border border-brand-border dark:border-white/5 rounded-[2rem] overflow-hidden hover:border-brand-purple/40 dark:hover:border-brand-purple/30 transition-all duration-300 cursor-pointer shadow-md hover:shadow-2xl hover:shadow-brand-purple/10 dark:hover:shadow-brand-purple/5 hover:scale-[1.01] flex flex-col h-full"
+                      className="group relative bg-brand-card dark:bg-brand-card border border-brand-border dark:border-white/5 rounded-[2rem] overflow-hidden hover:border-brand-purple/40 dark:hover:border-brand-purple/30 transition-colors duration-200 cursor-pointer shadow-md hover:shadow-xl flex flex-col h-full"
                     >
                       {/* Status Bar */}
                       <div className="h-1.5 w-full flex">
@@ -2320,12 +2227,13 @@ function InventoryDashboardView({
                           <span className="text-[8px] font-bold text-brand-text-secondary uppercase tracking-widest opacity-60">Qtd.</span>
                           <input 
                             type="number"
-                            className="w-[84px] bg-brand-bg/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-3 py-1.5 text-[12px] font-black text-brand-purple dark:text-white focus:border-brand-purple outline-none transition-all shadow-sm"
+                            className="w-[84px] bg-brand-bg/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-3 py-1.5 text-[12px] font-black text-brand-purple dark:text-white focus:border-brand-purple outline-none transition-colors shadow-sm"
                             value={desiredQtys[`${r.cod}-${r.filial}`] ?? r.suggestedPurchase}
-                            onChange={(e) => setDesiredQtys({
-                              ...desiredQtys,
-                              [`${r.cod}-${r.filial}`]: parseInt(e.target.value) || 0
-                            })}
+                            onChange={(e) => {
+                              const val = parseInt(e.target.value) || 0;
+                              const key = `${r.cod}-${r.filial}`;
+                              setDesiredQtys(prev => ({ ...prev, [key]: val }));
+                            }}
                           />
                         </div>
                         {isItemInCart(r.cod, r.filial) ? (
@@ -2344,14 +2252,14 @@ function InventoryDashboardView({
                           </button>
                         )}
                       </div>
-                    </motion.div>
+                    </div>
                   );
                 })}
               </div>
             ) : (
               /* Predictive Table */
-              <div className="bg-brand-container/40 border border-brand-border/10 rounded-2xl overflow-hidden shadow-2xl relative premium-glass backdrop-blur-3xl">
-                <div className="px-6 py-3 border-b border-brand-border/10 flex items-center justify-between bg-brand-card/40">
+              <div className="bg-brand-container border border-brand-border rounded-2xl overflow-hidden shadow-lg relative">
+                <div className="px-6 py-3 border-b border-brand-border/20 flex items-center justify-between bg-brand-card">
                   <div className="flex items-center gap-2">
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-brand-purple/10 border border-brand-purple/20 text-brand-purple text-[10px] font-bold">
                       <Zap className="w-3 h-3 text-brand-purple" />
@@ -2369,7 +2277,7 @@ function InventoryDashboardView({
                 </div>
                 <div ref={predictiveVirtualScroll.containerRef} className="overflow-auto max-h-[600px] custom-scrollbar relative">
                   <table className="w-full text-left text-xs border-separate border-spacing-0">
-                    <thead className="sticky top-0 bg-brand-card/95 backdrop-blur-3xl z-20 shadow-xs">
+                    <thead className="sticky top-0 bg-brand-container z-20 shadow-xs">
                       <tr>
                         <th className="px-6 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Cód</th>
                         <th className="px-4 py-4 border-b border-brand-border/10 text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono">Descrição</th>
@@ -3059,264 +2967,11 @@ function InventoryDashboardView({
           </div>
         )}
 
-        {viewMode === 'strategic' && (
-          <React.Fragment>
-      {/* Risk & Opportunity Heatmap */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="bg-brand-card/40 border border-brand-border/30 rounded-[3rem] p-10 premium-shadow relative overflow-hidden group premium-glass backdrop-blur-3xl">
-          <div className="absolute top-0 right-0 p-10 opacity-[0.03] group-hover:opacity-[0.08] transition-all duration-1000 transform group-hover:scale-150 rotate-12 pointer-events-none">
-            <Package className="w-48 h-48 text-brand-blue" />
-          </div>
-          <div className="flex items-center justify-between mb-10 relative z-10">
-            <div className="space-y-1">
-              <h3 className="text-[10px] font-black uppercase tracking-[0.4em] text-brand-text-secondary font-mono flex items-center gap-4">
-                <div className="w-10 h-px bg-brand-blue/40" />
-                DENSIDADE DE VOLUME
-              </h3>
-              <div className="text-[13px] font-black text-brand-text-primary tracking-tight">CONCENTRAÇÃO EM ESTOQUE</div>
-            </div>
-            <div className="flex items-center gap-3">
-              <div className="w-2.5 h-2.5 rounded-full bg-brand-blue animate-pulse glow-blue" />
-              <span className="text-[9px] font-black text-brand-blue uppercase tracking-[0.2em] bg-brand-blue/10 px-4 py-2 rounded-xl border border-brand-blue/20">LIVE DATA FEED</span>
-            </div>
-          </div>
-          <div className="space-y-6 relative z-10">
-            {Object.entries(data.inventoryRecords?.reduce((acc: Record<string, number>, r) => {
-              const volumeEstoque = (r.saldo || 0);
-              acc[r.filial] = (acc[r.filial] || 0) + volumeEstoque;
-              return acc;
-            }, {}) || {})
-              .sort((a, b) => (b[1] as number) - (a[1] as number))
-              .slice(0, 6)
-              .map(([filial, value], i, arr) => {
-                const max = Math.max(...arr.map(x => x[1] as number)) || 1;
-                const isSelected = selectedFiliais.includes(filial);
-                const isAnySelected = selectedFiliais.length > 0;
-                const percentageOfMax = ((value as number) / max) * 100;
-                
-                return (
-                  <motion.div 
-                    key={i} 
-                    initial={{ opacity: 0, x: -20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    transition={{ delay: i * 0.1 }}
-                    className={`group cursor-pointer p-4 rounded-2xl transition-all duration-500 ${isSelected ? 'bg-brand-blue/10 scale-[1.02] border border-brand-blue/20 glow-blue' : isAnySelected ? 'opacity-30 grayscale-[0.8]' : 'hover:bg-white/5 border border-transparent hover:border-white/5'}`}
-                    onClick={() => onToggleFilial(filial)}
-                  >
-                    <div className="flex justify-between items-center mb-3 px-2">
-                      <div className="flex items-center gap-3">
-                        <span className={`text-[10px] font-black font-mono px-2 py-1 rounded-lg border-2 transition-all ${isSelected ? 'bg-brand-blue border-brand-blue shadow-lg text-white' : 'bg-brand-bg dark:bg-black/40 border-brand-border dark:border-white/5 text-brand-text-secondary'}`}>
-                          #{i + 1}
-                        </span>
-                        <span className={`text-[13px] font-black uppercase tracking-tight transition-colors ${isSelected ? 'text-brand-blue' : 'text-brand-text-primary'}`}>
-                          {cleanFilialName(filial)}
-                        </span>
-                      </div>
-                      <div className="flex items-baseline gap-1">
-                        <span className={`text-[14px] font-black font-mono transition-colors ${isSelected ? 'text-brand-blue' : 'text-brand-text-primary'}`}>
-                          {Math.round(value as number).toLocaleString()}
-                        </span>
-                        <span className="text-[9px] font-black text-brand-text-secondary opacity-40 uppercase">QTY</span>
-                      </div>
-                    </div>
-                    <div className="h-2.5 bg-gray-100 dark:bg-black/60 rounded-full overflow-hidden p-0.5 border border-brand-border dark:border-white/5 shadow-inner">
-                      <motion.div 
-                        initial={{ width: 0 }}
-                        animate={{ width: `${percentageOfMax}%` }}
-                        transition={{ duration: 1.5, ease: "easeOut" }}
-                        className={`h-full rounded-full transition-all duration-1000 ${isSelected ? 'bg-brand-blue glow-blue shadow-[0_0_15px_rgba(59,130,246,0.6)]' : 'bg-gradient-to-r from-brand-blue/20 to-brand-blue shadow-[0_0_10px_rgba(59,130,246,0.3)]'}`}
-                      />
-                    </div>
-                  </motion.div>
-                );
-            })}
-          </div>
-        </div>
-
-        <div className="bg-brand-card/20 border border-brand-border/10 rounded-2xl p-6 relative overflow-hidden group">
-          <div className="absolute top-0 right-0 p-8 opacity-[0.02] group-hover:opacity-[0.05] transition-all duration-1000 transform group-hover:scale-110 -rotate-6 pointer-events-none">
-            <TrendingUp className="w-40 h-40 text-brand-purple" />
-          </div>
-          <div className="flex items-center justify-between mb-8 relative z-10">
-            <div className="space-y-1">
-              <h3 className="text-[9px] font-black uppercase tracking-[0.3em] text-brand-text-secondary font-mono flex items-center gap-3">
-                <div className="w-8 h-px bg-brand-purple/40" />
-                CAPACIDADE DE ESCOAMENTO
-              </h3>
-              <div className="text-xs font-black text-brand-text-primary tracking-tight">SCORE DE GIRO PREVENTIVO</div>
-            </div>
-            <div className="flex items-center gap-2">
-              <div className="w-1.5 h-1.5 rounded-full bg-brand-purple animate-pulse" />
-              <span className="text-[8px] font-black text-brand-purple uppercase tracking-widest bg-brand-purple/10 px-3 py-1.5 rounded-lg border border-brand-purple/20">CORTEX PREDICTION</span>
-            </div>
-          </div>
-          <div className="space-y-4 relative z-10">
-            {Object.entries(filteredData.filtered.reduce((acc: Record<string, number>, r: any) => {
-              const turnoverPotential = (r.total_mov / 12) * (1 / (r.coverage + 0.1));
-              acc[r.filial] = (acc[r.filial] || 0) + turnoverPotential;
-              return acc;
-            }, {}) || {})
-              .sort((a, b) => (b[1] as number) - (a[1] as number))
-              .slice(0, 6)
-              .map(([filial, value], i, arr) => {
-                const max = Math.max(...arr.map(x => x[1] as number)) || 1;
-                const isSelected = selectedFiliais.includes(filial);
-                const isAnySelected = selectedFiliais.length > 0;
-                const percentageOfMax = ((value as number) / max) * 100;
-                
-                return (
-                  <motion.div 
-                    key={i} 
-                    initial={{ opacity: 0, x: 20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    transition={{ delay: i * 0.1 }}
-                    className={`group cursor-pointer p-4 rounded-2xl transition-all duration-500 ${isSelected ? 'bg-brand-purple/10 scale-[1.02] border border-brand-purple/20 glow-purple' : isAnySelected ? 'opacity-30 grayscale-[0.8]' : 'hover:bg-white/5 border border-transparent hover:border-white/5'}`}
-                    onClick={() => onToggleFilial(filial)}
-                  >
-                    <div className="flex justify-between items-center mb-3 px-2">
-                      <div className="flex items-center gap-3">
-                        <span className={`text-[10px] font-black font-mono px-2 py-1 rounded-lg border-2 transition-all ${isSelected ? 'bg-brand-purple border-brand-purple shadow-lg text-white' : 'bg-brand-bg dark:bg-black/40 border-brand-border dark:border-white/5 text-brand-text-secondary'}`}>
-                          #{i + 1}
-                        </span>
-                        <span className={`text-[13px] font-black uppercase tracking-tight transition-colors ${isSelected ? 'text-brand-purple' : 'text-brand-text-primary'}`}>
-                          {cleanFilialName(filial)}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-3">
-                        <span className={`text-[14px] font-black font-mono transition-colors ${isSelected ? 'text-brand-purple' : 'text-brand-text-primary'}`}>
-                          {Math.round(value as number).toLocaleString()}
-                        </span>
-                        <div className={`w-2 h-2 rounded-full ${isSelected ? 'bg-brand-purple glow-purple shadow-lg' : 'bg-brand-purple/30'}`} />
-                      </div>
-                    </div>
-                    <div className="h-2.5 bg-gray-100 dark:bg-black/60 rounded-full overflow-hidden p-0.5 border border-brand-border dark:border-white/5 shadow-inner">
-                      <motion.div 
-                        initial={{ width: 0 }}
-                        animate={{ width: `${percentageOfMax}%` }}
-                        transition={{ duration: 1.5, ease: "easeOut" }}
-                        className={`h-full rounded-full transition-all duration-1000 ${isSelected ? 'bg-brand-purple glow-purple shadow-[0_0_15px_rgba(139,92,246,0.6)]' : 'bg-gradient-to-r from-brand-purple/20 to-brand-purple shadow-[0_0_10px_rgba(139,92,246,0.3)]'}`}
-                      />
-                    </div>
-                  </motion.div>
-                );
-            })}
-          </div>
-        </div>
-      </div>
-
-      {/* Executive Summary Charts */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="bg-brand-card/40 border border-brand-border rounded-[2.5rem] p-8 shadow-2xl premium-glass relative overflow-hidden group">
-          <div className="absolute top-0 right-0 p-8 opacity-5">
-             <Activity className="w-16 h-16 text-brand-blue" />
-          </div>
-          <h3 className="text-[10px] font-black text-brand-text-secondary uppercase tracking-[0.3em] font-mono mb-8 flex items-center gap-3">
-            <div className="h-1.5 w-1.5 rounded-full bg-brand-blue" />
-            Sincronismo de Demanda (12 Meses)
-          </h3>
-          <div className="h-[250px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={monthlyData} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
-                <defs>
-                  <linearGradient id="colorValueInventory" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.2}/>
-                    <stop offset="95%" stopColor="#3b82f6" stopOpacity={0}/>
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={chartColors.grid} />
-                <XAxis 
-                  dataKey="name" 
-                  axisLine={false} 
-                  tickLine={false} 
-                  tick={{ fill: chartColors.text, fontSize: 10, fontWeight: 700 }}
-                />
-                <YAxis 
-                  axisLine={false} 
-                  tickLine={false} 
-                  tick={{ fill: chartColors.text, fontSize: 10, fontWeight: 700 }}
-                  tickFormatter={(v) => fmtBRLSimple(v)}
-                />
-                <Tooltip 
-                  contentStyle={{ 
-                    backgroundColor: chartColors.tooltipBg, 
-                    borderColor: chartColors.grid,
-                    borderRadius: '16px',
-                    boxShadow: '0 10px 15px -3px rgba(0, 0, 0, 0.1)',
-                    color: chartColors.tooltipText 
-                  }}
-                  itemStyle={{ color: chartColors.tooltipText, fontSize: '11px', fontWeight: 700 }}
-                />
-                <Area 
-                  type="monotone" 
-                  dataKey="value" 
-                  stroke="#3b82f6" 
-                  strokeWidth={4} 
-                  fillOpacity={1} 
-                  fill="url(#colorValueInventory)" 
-                  animationDuration={2000}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        <div className="bg-brand-card/40 border border-brand-border rounded-[2.5rem] p-8 shadow-2xl premium-glass relative overflow-hidden group">
-          <div className="absolute top-0 right-0 p-8 opacity-5">
-             <Layers className="w-16 h-16 text-brand-purple" />
-          </div>
-          <h3 className="text-[10px] font-black text-brand-text-secondary uppercase tracking-[0.3em] font-mono mb-8 flex items-center gap-3">
-            <div className="h-1.5 w-1.5 rounded-full bg-brand-purple" />
-            Ranking de Volume por Segmento
-          </h3>
-          <div className="h-[250px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={topGrupos} layout="vertical" margin={{ top: 0, right: 40, left: 40, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" horizontal={true} vertical={false} stroke={chartColors.grid} />
-                <XAxis type="number" hide />
-                <YAxis 
-                  dataKey="name" 
-                  type="category" 
-                  axisLine={false} 
-                  tickLine={false} 
-                  width={100}
-                  tick={{ fill: chartColors.text, fontSize: 10, fontWeight: 700 }}
-                />
-                <Tooltip 
-                  cursor={{ fill: 'rgba(255,255,255,0.02)' }}
-                  contentStyle={{ 
-                    backgroundColor: chartColors.tooltipBg, 
-                    borderColor: chartColors.grid,
-                    borderRadius: '16px',
-                    color: chartColors.tooltipText 
-                  }}
-                />
-                <Bar 
-                  dataKey="value" 
-                  radius={[0, 10, 10, 0]} 
-                  barSize={18}
-                  onClick={(data) => setFilters.setGroup(filters.group === data.name ? '' : data.name)}
-                >
-                  {topGrupos.map((entry, index) => (
-                    <Cell 
-                      key={`cell-${index}`} 
-                      fill={COLORS[index % COLORS.length]} 
-                      fillOpacity={filters.group === entry.name ? 1 : filters.group ? 0.2 : 0.8}
-                    />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-      </div>
-      </React.Fragment>
-      )}
-
               {viewMode === 'standard' && (
                 <>
                   {viewType === 'grid' ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4 p-6 bg-brand-bg">
-                  {actionFilteredData.map((r_raw: any, idx: number) => {
+                  {(pageSize === 'all' ? actionFilteredData.slice(0, 120) : actionFilteredData).map((r_raw: any, idx: number) => {
                     const r = r_raw;
                     const transferInfo = getTransferFiliais(r);
                     const isCritical = r.statusSignal === 'RUPTURA' || (r.curva === 'A' && r.coverage < 1);
@@ -3331,14 +2986,10 @@ function InventoryDashboardView({
                     const isExcess = r.statusSignal === 'ESTOQUE_ALTO';
 
                     return (
-                      <motion.div 
-                        initial={{ opacity: 0, scale: 0.95 }}
-                        whileInView={{ opacity: 1, scale: 1 }}
-                        viewport={{ once: true }}
-                        transition={{ delay: (idx % 12) * 0.02 }}
+                      <div 
                         key={`${r.cod}-${r.filial}-${idx}`} 
                         onClick={() => setSelectedItem(r)}
-                        className="group relative bg-brand-card dark:bg-brand-card/30 border border-brand-border dark:border-white/5 rounded-[2rem] overflow-hidden hover:border-brand-blue/40 dark:hover:border-brand-blue/30 transition-all duration-300 cursor-pointer shadow-md hover:shadow-2xl hover:shadow-brand-blue/10 dark:hover:shadow-brand-blue/5 hover:scale-[1.01] flex flex-col h-full"
+                        className="group relative bg-brand-card dark:bg-brand-card border border-brand-border dark:border-white/5 rounded-[2rem] overflow-hidden hover:border-brand-blue/40 dark:hover:border-brand-blue/30 transition-colors duration-200 cursor-pointer shadow-md hover:shadow-xl flex flex-col h-full"
                       >
                         {/* Status Bar at the top */}
                         <div className="h-1.5 w-full flex">
@@ -3519,12 +3170,13 @@ function InventoryDashboardView({
                             <div className="relative group/input">
                               <input 
                                 type="number"
-                                className="w-[84px] bg-brand-bg/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-3 py-1.5 text-[12px] font-black text-brand-text-primary dark:text-white focus:border-brand-blue outline-none transition-all shadow-sm"
+                                className="w-[84px] bg-brand-bg/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-3 py-1.5 text-[12px] font-black text-brand-text-primary dark:text-white focus:border-brand-blue outline-none transition-colors shadow-sm"
                                 value={desiredQtys[`${r.cod}-${r.filial}`] ?? r.suggestedPurchase}
-                                onChange={(e) => setDesiredQtys({
-                                  ...desiredQtys,
-                                  [`${r.cod}-${r.filial}`]: parseInt(e.target.value) || 0
-                                })}
+                                onChange={(e) => {
+                                  const val = parseInt(e.target.value) || 0;
+                                  const key = `${r.cod}-${r.filial}`;
+                                  setDesiredQtys(prev => ({ ...prev, [key]: val }));
+                                }}
                               />
                             </div>
                           </div>
@@ -3552,7 +3204,7 @@ function InventoryDashboardView({
                             </button>
                           )}
                         </div>
-                      </motion.div>
+                      </div>
                     );
                   })}
                 </div>
@@ -3622,46 +3274,46 @@ function InventoryDashboardView({
                     className="overflow-auto max-h-[640px] rounded-2xl border border-brand-border/30 shadow-inner bg-brand-card/40 dark:bg-black/20 custom-scrollbar relative"
                   >
                     <table className="w-full text-left text-xs border-separate border-spacing-0">
-                      <thead className="sticky top-0 z-20 bg-brand-card/95 dark:bg-brand-card/95 backdrop-blur-md shadow-xs">
+                      <thead className="sticky top-0 z-20 bg-brand-container shadow-xs">
                         <tr className="bg-black/5 dark:bg-white/5">
-                          <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Cód</th>
-                          <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Item / Descrição</th>
+                          <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Cód</th>
+                          <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Item / Descrição</th>
                           {filters.criterio === 'TRANSFERENCIA' ? (
                             <>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Filial Origem</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Saldo Origem</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Filial Destino</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Saldo Destino</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Qtd. Recomendada</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Qtd. Desejada</th>
-                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Status / Justificativa</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Filial Origem</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Saldo Origem</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Filial Destino</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Saldo Destino</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Qtd. Recomendada</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Qtd. Desejada</th>
+                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Status / Justificativa</th>
                             </>
                           ) : filters.criterio === 'COMPRA' ? (
                             <>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Filial</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Saldo</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Mvto 12M</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Méd. Mes</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Curva</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Status</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Qtd. Sugerida Compra</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Qtd. Desejada</th>
-                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Status / Justificativa</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Filial</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Saldo</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Mvto 12M</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Méd. Mes</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Curva</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Status</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Qtd. Sugerida Compra</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Qtd. Desejada</th>
+                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Status / Justificativa</th>
                             </>
                           ) : (
                             <>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Filial</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Saldo</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Mvto 12M</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Méd. Mes</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Curva</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Status</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Disponível Tranf.</th>
-                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Qtd. Desejada</th>
-                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Onde Encontrar / Seleção</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Filial</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Saldo</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Mvto 12M</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Méd. Mes</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Curva</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Status</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-right font-mono sticky top-0 bg-brand-container">Disponível Tranf.</th>
+                              <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center font-mono sticky top-0 bg-brand-container">Qtd. Desejada</th>
+                              <th className="px-6 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary font-mono sticky top-0 bg-brand-container">Onde Encontrar / Seleção</th>
                             </>
                           )}
-                          <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center whitespace-nowrap font-mono sticky top-0 bg-brand-container/95 backdrop-blur-md">Ação</th>
+                          <th className="px-4 py-4 border-b border-brand-border text-[9px] uppercase font-black tracking-widest text-brand-text-secondary text-center whitespace-nowrap font-mono sticky top-0 bg-brand-container">Ação</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-brand-border">
@@ -3740,12 +3392,13 @@ function InventoryDashboardView({
                                     <td className="px-4 py-3 text-center" onClick={(e) => e.stopPropagation()}>
                                       <input 
                                         type="number"
-                                        className="w-16 bg-brand-bg/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-2 py-1 text-[11px] font-black text-center text-brand-text-primary dark:text-white focus:border-brand-blue outline-none transition-all shadow-inner"
+                                        className="w-16 bg-brand-bg/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-2 py-1 text-[11px] font-black text-center text-brand-text-primary dark:text-white focus:border-brand-blue outline-none transition-colors shadow-inner"
                                         value={desiredQtys[`${r.cod}-${r.filial}`] ?? r.recommendedTransferQty}
-                                        onChange={(e) => setDesiredQtys({
-                                          ...desiredQtys,
-                                          [`${r.cod}-${r.filial}`]: parseInt(e.target.value) || 0
-                                        })}
+                                        onChange={(e) => {
+                                          const val = parseInt(e.target.value) || 0;
+                                          const key = `${r.cod}-${r.filial}`;
+                                          setDesiredQtys(prev => ({ ...prev, [key]: val }));
+                                        }}
                                       />
                                     </td>
                                     <td className="px-6 py-3">
@@ -3788,12 +3441,13 @@ function InventoryDashboardView({
                                     <td className="px-4 py-3 text-center" onClick={(e) => e.stopPropagation()}>
                                       <input 
                                         type="number"
-                                        className="w-16 bg-brand-bg/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-2 py-1 text-[11px] font-black text-center text-brand-text-primary dark:text-white focus:border-brand-blue outline-none transition-all shadow-inner"
+                                        className="w-16 bg-brand-bg/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-2 py-1 text-[11px] font-black text-center text-brand-text-primary dark:text-white focus:border-brand-blue outline-none transition-colors shadow-inner"
                                         value={desiredQtys[`${r.cod}-${r.filial}`] ?? r.suggestedPurchase}
-                                        onChange={(e) => setDesiredQtys({
-                                          ...desiredQtys,
-                                          [`${r.cod}-${r.filial}`]: parseInt(e.target.value) || 0
-                                        })}
+                                        onChange={(e) => {
+                                          const val = parseInt(e.target.value) || 0;
+                                          const key = `${r.cod}-${r.filial}`;
+                                          setDesiredQtys(prev => ({ ...prev, [key]: val }));
+                                        }}
                                       />
                                     </td>
                                     <td className="px-6 py-3">
@@ -3836,12 +3490,13 @@ function InventoryDashboardView({
                                     <td className="px-4 py-3 text-center" onClick={(e) => e.stopPropagation()}>
                                       <input 
                                         type="number"
-                                        className="w-16 bg-brand-bg/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-2 py-1 text-[11px] font-black text-center text-brand-text-primary dark:text-white focus:border-brand-blue outline-none transition-all shadow-inner"
+                                        className="w-16 bg-brand-bg/50 dark:bg-black/40 border border-brand-border dark:border-white/5 rounded-xl px-2 py-1 text-[11px] font-black text-center text-brand-text-primary dark:text-white focus:border-brand-blue outline-none transition-colors shadow-inner"
                                         value={desiredQtys[`${r.cod}-${r.filial}`] ?? r.suggestedPurchase}
-                                        onChange={(e) => setDesiredQtys({
-                                          ...desiredQtys,
-                                          [`${r.cod}-${r.filial}`]: parseInt(e.target.value) || 0
-                                        })}
+                                        onChange={(e) => {
+                                          const val = parseInt(e.target.value) || 0;
+                                          const key = `${r.cod}-${r.filial}`;
+                                          setDesiredQtys(prev => ({ ...prev, [key]: val }));
+                                        }}
                                       />
                                     </td>
                                     <td className="px-6 py-3" onClick={(e) => e.stopPropagation()}>
@@ -3922,7 +3577,7 @@ function InventoryDashboardView({
                 </div>
               )}
 
-              <div className="p-6 border-t border-brand-border/30 dark:border-white/5 bg-black/[0.03] dark:bg-white/[0.02] backdrop-blur-3xl flex flex-wrap justify-between items-center gap-4">
+              <div className="p-6 border-t border-brand-border bg-brand-container flex flex-wrap justify-between items-center gap-4">
                 <div className="flex items-center gap-3">
                   <div className="text-[9px] text-brand-text-secondary font-black font-mono uppercase tracking-[0.1em]">
                     {pageSize === 'all' ? (
@@ -4327,8 +3982,8 @@ function Dashboard() {
   }, [filterComprador]);
 
   useEffect(() => {
-    localStorage.setItem('cortex-searchTerm', searchTerm);
-  }, [searchTerm]);
+    localStorage.setItem('cortex-searchTerm', debouncedSearchTerm);
+  }, [debouncedSearchTerm]);
 
   const [filterCriterio, setFilterCriterio] = useState<string>('');
   const [filterABC, setFilterABC] = useState<string>('');
@@ -4918,46 +4573,56 @@ function Dashboard() {
   const transferableMap = useMemo(() => {
     if (!data?.inventoryRecords) return {};
     const map: Record<string, { filial: string, saldo: number, total_mov: number }[]> = {};
-    for (const rOriginal of data.inventoryRecords) {
-      let r = { ...rOriginal };
-      if (filterAno && r.mesesByYear && r.mesesByYear[parseInt(filterAno, 10)]) {
-        const yearInt = parseInt(filterAno, 10);
-        const meses = r.mesesByYear[yearInt];
-        const total_mov = meses.reduce((a: number, b: number) => a + b, 0);
-        r.total_mov = total_mov;
-        r.saldoTransferivel = Math.max(0, r.saldo - total_mov);
-      } else if (!filterAno && r.mesesByYear) {
-        const years = Object.keys(r.mesesByYear).map(y => parseInt(y, 10));
-        if (years.length > 0) {
+    const yearInt = filterAno ? parseInt(filterAno, 10) : 0;
+
+    for (let idx = 0; idx < data.inventoryRecords.length; idx++) {
+      const rOriginal = data.inventoryRecords[idx];
+      let totalMov = rOriginal.total_mov || 0;
+      let saldoTransferivel = rOriginal.saldoTransferivel || 0;
+
+      if (yearInt && rOriginal.mesesByYear && rOriginal.mesesByYear[yearInt]) {
+        const meses = rOriginal.mesesByYear[yearInt];
+        totalMov = 0;
+        for (let m = 0; m < meses.length; m++) totalMov += meses[m] || 0;
+        saldoTransferivel = Math.max(0, rOriginal.saldo - totalMov);
+      } else if (!filterAno && rOriginal.mesesByYear) {
+        const yrValues = Object.values(rOriginal.mesesByYear) as number[][];
+        if (yrValues.length > 0) {
           let sumTotal = 0;
-          years.forEach(yr => {
-            const yrMeses = r.mesesByYear![yr];
+          for (let y = 0; y < yrValues.length; y++) {
+            const yrMeses = yrValues[y];
             if (yrMeses) {
-              sumTotal += yrMeses.reduce((a: number, b: number) => a + b, 0);
+              for (let m = 0; m < yrMeses.length; m++) sumTotal += yrMeses[m] || 0;
             }
-          });
-          r.total_mov = sumTotal;
-          r.saldoTransferivel = Math.max(0, r.saldo - sumTotal);
+          }
+          totalMov = sumTotal;
+          saldoTransferivel = Math.max(0, rOriginal.saldo - sumTotal);
         }
       }
       
-      if (r.saldoTransferivel > 0) {
-        if (!map[r.cod]) map[r.cod] = [];
-        map[r.cod].push({ 
-          filial: r.filial.split(' - ')[0], 
-          saldo: r.saldoTransferivel,
-          total_mov: r.total_mov || 0
+      if (saldoTransferivel > 0) {
+        let bucket = map[rOriginal.cod];
+        if (!bucket) {
+          bucket = [];
+          map[rOriginal.cod] = bucket;
+        }
+        bucket.push({ 
+          filial: rOriginal.filial.split(' - ')[0], 
+          saldo: saldoTransferivel,
+          total_mov: totalMov
         });
       }
     }
     
     // Sort each item's options: SM (total_mov === 0) first, then by highest saldo
     Object.values(map).forEach(options => {
-      options.sort((a, b) => {
-        if (a.total_mov === 0 && b.total_mov !== 0) return -1;
-        if (b.total_mov === 0 && a.total_mov !== 0) return 1;
-        return b.saldo - a.saldo;
-      });
+      if (options.length > 1) {
+        options.sort((a, b) => {
+          if (a.total_mov === 0 && b.total_mov !== 0) return -1;
+          if (b.total_mov === 0 && a.total_mov !== 0) return 1;
+          return b.saldo - a.saldo;
+        });
+      }
     });
 
     return map;
@@ -4992,40 +4657,45 @@ function Dashboard() {
 
   const enrichedInventoryRecords = useMemo(() => {
     if (!data?.inventoryRecords) return [];
+    const yearInt = filterAno ? parseInt(filterAno, 10) : 0;
     
     return data.inventoryRecords.map((rOriginal: any) => {
       let r = { ...rOriginal };
-      if (filterAno && r.mesesByYear && r.mesesByYear[parseInt(filterAno, 10)]) {
-        const yearInt = parseInt(filterAno, 10);
-        r.meses = r.mesesByYear[yearInt];
-        r.total_mov = r.meses.reduce((a: number, b: number) => a + b, 0);
+      if (yearInt && r.mesesByYear && r.mesesByYear[yearInt]) {
+        const meses = r.mesesByYear[yearInt];
+        r.meses = meses;
+        const m0 = meses[0] || 0, m1 = meses[1] || 0, m2 = meses[2] || 0;
+        const m3 = meses[3] || 0, m4 = meses[4] || 0, m5 = meses[5] || 0;
+        const m6 = meses[6] || 0, m7 = meses[7] || 0, m8 = meses[8] || 0;
+        const m9 = meses[9] || 0, m10 = meses[10] || 0, m11 = meses[11] || 0;
+        r.t1 = m0 + m1 + m2;
+        r.t2 = m3 + m4 + m5;
+        r.t3 = m6 + m7 + m8;
+        r.t4 = m9 + m10 + m11;
+        r.total_mov = r.t1 + r.t2 + r.t3 + r.t4;
         r.media = r.total_mov / 12;
-        r.t1 = r.meses.slice(0, 3).reduce((a: number, b: number) => a + b, 0);
-        r.t2 = r.meses.slice(3, 6).reduce((a: number, b: number) => a + b, 0);
-        r.t3 = r.meses.slice(6, 9).reduce((a: number, b: number) => a + b, 0);
-        r.t4 = r.meses.slice(9, 12).reduce((a: number, b: number) => a + b, 0);
         r.cobertura = r.media > 0 ? r.saldo / r.media : (r.saldo > 0 ? 99 : 0);
         r.sugestao = Math.max(0, (r.media * 2) - r.saldo);
         r.saldoTransferivel = Math.max(0, r.saldo - r.total_mov);
       } else if (!filterAno && r.mesesByYear) {
-        const years = Object.keys(r.mesesByYear).map(y => parseInt(y, 10));
-        if (years.length > 0) {
-          const sumMeses = Array(12).fill(0);
-          years.forEach(yr => {
-            const yrMeses = r.mesesByYear![yr];
+        const yrValues = Object.values(r.mesesByYear);
+        if (yrValues.length > 0) {
+          const sumMeses = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+          for (let y = 0; y < yrValues.length; y++) {
+            const yrMeses = yrValues[y] as number[];
             if (yrMeses) {
               for (let m = 0; m < 12; m++) {
                 sumMeses[m] += yrMeses[m] || 0;
               }
             }
-          });
+          }
           r.meses = sumMeses;
-          r.total_mov = r.meses.reduce((a: number, b: number) => a + b, 0);
+          r.t1 = sumMeses[0] + sumMeses[1] + sumMeses[2];
+          r.t2 = sumMeses[3] + sumMeses[4] + sumMeses[5];
+          r.t3 = sumMeses[6] + sumMeses[7] + sumMeses[8];
+          r.t4 = sumMeses[9] + sumMeses[10] + sumMeses[11];
+          r.total_mov = r.t1 + r.t2 + r.t3 + r.t4;
           r.media = r.total_mov / 12;
-          r.t1 = r.meses.slice(0, 3).reduce((a: number, b: number) => a + b, 0);
-          r.t2 = r.meses.slice(3, 6).reduce((a: number, b: number) => a + b, 0);
-          r.t3 = r.meses.slice(6, 9).reduce((a: number, b: number) => a + b, 0);
-          r.t4 = r.meses.slice(9, 12).reduce((a: number, b: number) => a + b, 0);
           r.cobertura = r.media > 0 ? r.saldo / r.media : (r.saldo > 0 ? 99 : 0);
           r.sugestao = Math.max(0, (r.media * 2) - r.saldo);
           r.saldoTransferivel = Math.max(0, r.saldo - r.total_mov);
@@ -5200,20 +4870,27 @@ function Dashboard() {
         return false;
       };
 
-      const hasAsteriskCodeMatch = (isExactContainsSearch && normSearch)
-        ? enrichedInventoryRecords.some((r: any) => isItemCodeMatch(r))
-        : false;
+      let hasExactCodeMatch = false;
+      let hasExactDescMatch = false;
+      if (!isExactContainsSearch && normSearch) {
+        for (let i = 0; i < enrichedInventoryRecords.length; i++) {
+          const r = enrichedInventoryRecords[i];
+          const normCod = r._normCod || normalizeString(r.cod);
+          const normCatFab = r._normCatFab || normalizeString(r.num_cat_fab || '');
+          if (normCod === normSearch || normCatFab === normSearch) {
+            hasExactCodeMatch = true;
+            break;
+          }
+          if (!hasExactDescMatch) {
+            const normDesc = r._normDesc || normalizeString(r.desc);
+            if (normDesc === normSearch) hasExactDescMatch = true;
+          }
+        }
+      }
 
-      const hasExactCodeMatch = (!isExactContainsSearch && normSearch) ? enrichedInventoryRecords.some((r: any) => {
-        const normCod = r._normCod || normalizeString(r.cod);
-        const normCatFab = r._normCatFab || normalizeString(r.num_cat_fab || '');
-        return normCod === normSearch || normCatFab === normSearch;
-      }) : false;
-
-      const hasExactDescMatch = (!isExactContainsSearch && normSearch) ? enrichedInventoryRecords.some((r: any) => {
-        const normDesc = r._normDesc || normalizeString(r.desc);
-        return normDesc === normSearch;
-      }) : false;
+      const selectedFilialIds = selectedFiliais.length > 0
+        ? new Set(selectedFiliais.map(getBranchId))
+        : null;
       
       const processedBase = [];
       const criteriaCounts = { ALL: 0, COMPRA: 0, TRANSFERENCIA: 0, URGENTE: 0, COMPRAR_JA: 0, COMPRAR_BREVE: 0, OK: 0, ESTOQUE_ALTO: 0, SEM_MOVIMENTO: 0 };
@@ -5304,7 +4981,7 @@ function Dashboard() {
           if (r.saldo > 0) filialStats[r.filial].skusWithStock++;
         }
 
-        const isBranchMatch = selectedFiliais.length === 0 || selectedFiliais.some(f => getBranchId(f) === getBranchId(r.filial));
+        const isBranchMatch = !selectedFilialIds || selectedFilialIds.has(getBranchId(r.filial));
         if (isBranchMatch) {
           const { statusSignal, suggestedPurchase, hasTransfer, transferDirection, coverage } = r;
           let pass = true;
@@ -5321,7 +4998,7 @@ function Dashboard() {
           }
           
           if (pass) {
-            processedBase.push({ ...r, _searchScore: searchScore });
+            processedBase.push(normSearch ? { ...r, _searchScore: searchScore } : r);
           }
 
           criteriaCounts.ALL++;
@@ -5361,8 +5038,8 @@ function Dashboard() {
       return {
         inventory: {
           filtered: normSearch 
-            ? processedBase.sort((a, b) => b._searchScore - a._searchScore || (a.desc || '').localeCompare(b.desc || '', 'pt-BR', { sensitivity: 'base' }))
-            : processedBase.sort((a, b) => (a.desc || '').localeCompare(b.desc || '', 'pt-BR', { sensitivity: 'base' })),
+            ? processedBase.sort((a, b) => b._searchScore - a._searchScore || PT_COLLATOR.compare(a.desc || '', b.desc || ''))
+            : processedBase.sort((a, b) => PT_COLLATOR.compare(a.desc || '', b.desc || '')),
           counts: criteriaCounts,
           critDistribution: Object.entries(criteriaCounts).filter(([n]) => !['ALL', 'COMPRA', 'TRANSFERENCIA'].includes(n)).map(([name, value]) => ({ name, value })),
           abcData: Object.entries(abcMetrics).map(([name, data]) => ({ name, items: data.items, mov: data.mov })),
@@ -5388,9 +5065,10 @@ function Dashboard() {
 
     const availableYears = [...new Set((data.records || []).map(r => r.ano).filter(Boolean))].sort((a, b) => Number(b) - Number(a));
 
+    const selectedFilialIdsFinance = selectedFiliais.length > 0 ? new Set(selectedFiliais.map(getBranchId)) : null;
     const res = { total: 0, nfs: new Set(), partners: new Set(), totalVolume: 0, items: new Set(), partnerAgg: {} as any, groupAgg: {} as any, filialAgg: {} as any, monthly: Array.from({ length: 12 }, (_, i) => ({ name: MONTH_NAMES[i], value: 0 })) };
     (data.records || []).forEach(r => {
-      const isBranchMatch = selectedFiliais.length === 0 || selectedFiliais.some(f => getBranchId(f) === getBranchId(r.filial));
+      const isBranchMatch = !selectedFilialIdsFinance || selectedFilialIdsFinance.has(getBranchId(r.filial));
       const match = isBranchMatch && 
                     (!filterPartner || r.parceiro === filterPartner) && 
                     (!filterGroup || r.grupo === filterGroup) &&
@@ -5443,7 +5121,7 @@ function Dashboard() {
       availableCompradores,
       availableYears
     };
-  }, [data, appMode, filterPartner, filterGroup, filterFab, filterComprador, filterCriterio, filterABC, filterAno, debouncedSearchTerm, selectedFiliais, staticInventoryFilters, transferableMap]);
+  }, [data, appMode, enrichedInventoryRecords, filterPartner, filterGroup, filterFab, filterComprador, filterCriterio, filterABC, filterAno, debouncedSearchTerm, selectedFiliais, staticInventoryFilters, transferableMap, currentMonthIdx]);
 
   const shouldHideSidebar = true;
 

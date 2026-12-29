@@ -156,7 +156,7 @@
 
   .premium-glass {
     background-color: var(--glass-bg);
-    @apply backdrop-blur-2xl border border-brand-border shadow-soft;
+    @apply backdrop-blur-sm border border-brand-border shadow-soft;
   }
 
   .shadow-soft {

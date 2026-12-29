@@ -35,6 +35,30 @@ function stripAccentsUpper(val: string): string {
     .trim();
 }
 
+const regionCache = new Map<string, BranchRegion>();
+const branchKeyCache = new Map<string, string>();
+const inventoryByCodCache = new WeakMap<any[], Map<string, any[]>>();
+
+export function getInventoryByCodMap(inventoryRecords: any[]): Map<string, any[]> {
+  if (!inventoryRecords || inventoryRecords.length === 0) return new Map();
+  let codMap = inventoryByCodCache.get(inventoryRecords);
+  if (codMap) return codMap;
+  codMap = new Map<string, any[]>();
+  for (let i = 0; i < inventoryRecords.length; i++) {
+    const rec = inventoryRecords[i];
+    if (!rec) continue;
+    const key = rec.cod;
+    let bucket = codMap.get(key);
+    if (!bucket) {
+      bucket = [];
+      codMap.set(key, bucket);
+    }
+    bucket.push(rec);
+  }
+  inventoryByCodCache.set(inventoryRecords, codMap);
+  return codMap;
+}
+
 /**
  * Classifica a filial em SP ou MG conforme regra operacional:
  * - SP: Matriz (Franca) e Pedregulho
@@ -42,28 +66,31 @@ function stripAccentsUpper(val: string): string {
  */
 export function getBranchRegion(filial?: string): BranchRegion {
   if (!filial) return 'OUTRA';
+  const cached = regionCache.get(filial);
+  if (cached !== undefined) return cached;
+
   const rawUpper = stripAccentsUpper(filial);
   const cleanedUpper = stripAccentsUpper(cleanFilialName(filial));
   const tokens = rawUpper.split(/[\s\-_/.,()]+/).filter(Boolean);
   const firstCode = rawUpper.split(' - ')[0].trim();
 
+  let result: BranchRegion = 'OUTRA';
   if (
     SP_PATTERNS.some((p) => rawUpper.includes(p) || cleanedUpper.includes(p)) ||
     SP_CODES.has(firstCode) ||
     tokens.some((t) => SP_CODES.has(t))
   ) {
-    return 'SP';
-  }
-
-  if (
+    result = 'SP';
+  } else if (
     MG_PATTERNS.some((p) => rawUpper.includes(p) || cleanedUpper.includes(p)) ||
     MG_CODES.has(firstCode) ||
     tokens.some((t) => MG_CODES.has(t))
   ) {
-    return 'MG';
+    result = 'MG';
   }
 
-  return 'OUTRA';
+  regionCache.set(filial, result);
+  return result;
 }
 
 export function isSameRegion(filialA?: string, filialB?: string): boolean {
@@ -81,7 +108,11 @@ export function getRegionLabel(region: BranchRegion): string {
 
 export function normalizeBranchKey(filial?: string): string {
   if (!filial) return 'GERAL';
-  return stripAccentsUpper(cleanFilialName(filial));
+  const cached = branchKeyCache.get(filial);
+  if (cached !== undefined) return cached;
+  const key = stripAccentsUpper(cleanFilialName(filial));
+  branchKeyCache.set(filial, key);
+  return key;
 }
 
 export function getReservationKey(cod: string, filial: string): string {
@@ -281,15 +312,19 @@ export function getDonorOptionsForItem(
   filterAno?: string,
   onlyPositiveNet: boolean = true
 ): DonorBranchOption[] {
-  if (!targetItem || !inventoryRecords) return [];
+  if (!targetItem || !inventoryRecords || inventoryRecords.length === 0) return [];
+
+  const codMap = getInventoryByCodMap(inventoryRecords);
+  const skuRecords = codMap.get(targetItem.cod);
+  if (!skuRecords || skuRecords.length === 0) return [];
 
   const targetBranchKey = normalizeBranchKey(targetItem.filial);
   const unitCostFallback = getUnitCost(targetItem);
 
   const options: DonorBranchOption[] = [];
 
-  for (const rec of inventoryRecords) {
-    if (rec.cod !== targetItem.cod) continue;
+  for (let i = 0; i < skuRecords.length; i++) {
+    const rec = skuRecords[i];
     const recBranchKey = normalizeBranchKey(rec.filial);
     if (recBranchKey === targetBranchKey) continue;
 
@@ -437,6 +472,15 @@ export interface PurchaseSweepSummary {
   totalSemGiroRescued: number;
 }
 
+export const EMPTY_SWEEP_SUMMARY: PurchaseSweepSummary = {
+  candidates: [],
+  optimizableCount: 0,
+  totalUnitsConvertible: 0,
+  totalRemainingPurchaseUnits: 0,
+  totalPotentialSavings: 0,
+  totalSemGiroRescued: 0,
+};
+
 /**
  * Varre todos os itens do carrinho de compras em lote, usando reserva virtual incremental
  * para que dois itens/filiais nunca consumam o mesmo saldo da mesma filial doadora.
@@ -448,6 +492,9 @@ export function analyzePurchaseCartSweep(
   filterAno?: string,
   includeOtherRegion: boolean = false
 ): PurchaseSweepSummary {
+  if (!purchaseItems || purchaseItems.length === 0 || !inventoryRecords || inventoryRecords.length === 0) {
+    return EMPTY_SWEEP_SUMMARY;
+  }
   const runningReserved = { ...computeReservedBySourceMap(cartItems) };
   const candidates: PurchaseSweepCandidate[] = [];
 

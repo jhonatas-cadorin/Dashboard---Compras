@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 
 export interface UseVirtualScrollOptions {
   count: number;
@@ -7,7 +7,7 @@ export interface UseVirtualScrollOptions {
 }
 
 export interface UseVirtualScrollResult {
-  containerRef: React.RefObject<HTMLDivElement | null>;
+  containerRef: (node: HTMLDivElement | null) => void;
   scrollTop: number;
   containerHeight: number;
   startIndex: number;
@@ -21,35 +21,102 @@ export interface UseVirtualScrollResult {
   scrollToIndex: (index: number) => void;
 }
 
+interface VirtualRangeState {
+  startIndex: number;
+  endIndex: number;
+  isScrolledDown: boolean;
+}
+
+function computeRange(
+  scrollTop: number,
+  containerHeight: number,
+  count: number,
+  rowHeight: number,
+  overscan: number
+): VirtualRangeState {
+  if (count <= 0) {
+    return { startIndex: 0, endIndex: 0, isScrolledDown: false };
+  }
+  const totalHeight = count * rowHeight;
+  const effectiveScrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, totalHeight - containerHeight)));
+  const visibleCount = Math.ceil(containerHeight / rowHeight);
+  const firstVisible = Math.floor(effectiveScrollTop / rowHeight);
+  const startIndex = Math.max(0, firstVisible - overscan);
+  const endIndex = Math.min(count, Math.max(startIndex, firstVisible + visibleCount + overscan));
+  return {
+    startIndex,
+    endIndex,
+    isScrolledDown: effectiveScrollTop > 200,
+  };
+}
+
 /**
  * High-performance virtual scrolling hook for tables and lists.
- * Renders only visible rows + overscan buffer to optimize DOM performance
- * when handling large ERP inventory datasets.
+ * Only triggers React re-renders when the visible row window (startIndex/endIndex)
+ * or scroll-to-top threshold actually changes, eliminating 60fps per-pixel re-renders.
  */
 export function useVirtualScroll({
   count,
   rowHeight = 52,
   overscan = 8
 }: UseVirtualScrollOptions): UseVirtualScrollResult {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [containerHeight, setContainerHeight] = useState(620);
+  const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
+  const elRef = useRef<HTMLDivElement | null>(null);
+  const scrollTopRef = useRef(0);
+  const containerHeightRef = useRef(620);
+  const countRef = useRef(count);
+  const rowHeightRef = useRef(rowHeight);
+  const overscanRef = useRef(overscan);
 
-  // Set up scroll and resize listeners with requestAnimationFrame
+  countRef.current = count;
+  rowHeightRef.current = rowHeight;
+  overscanRef.current = overscan;
+
+  const [range, setRange] = useState<VirtualRangeState>(() =>
+    computeRange(0, 620, count, rowHeight, overscan)
+  );
+
+  const syncRange = useCallback((nextScrollTop: number, nextHeight: number) => {
+    scrollTopRef.current = nextScrollTop;
+    containerHeightRef.current = nextHeight;
+    const next = computeRange(
+      nextScrollTop,
+      nextHeight,
+      countRef.current,
+      rowHeightRef.current,
+      overscanRef.current
+    );
+    setRange((prev) => {
+      if (
+        prev.startIndex === next.startIndex &&
+        prev.endIndex === next.endIndex &&
+        prev.isScrolledDown === next.isScrolledDown
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
+  const containerRef = useCallback((node: HTMLDivElement | null) => {
+    elRef.current = node;
+    setContainerEl(node);
+  }, []);
+
   useEffect(() => {
-    const el = containerRef.current;
+    const el = containerEl;
     if (!el) return;
 
-    if (el.clientHeight > 0) {
-      setContainerHeight(el.clientHeight);
-    }
+    const initialHeight = el.clientHeight > 0 ? el.clientHeight : containerHeightRef.current;
+    syncRange(el.scrollTop, initialHeight);
 
     let rafId: number | null = null;
     const handleScroll = () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (rafId !== null) return;
       rafId = requestAnimationFrame(() => {
-        if (el) {
-          setScrollTop(el.scrollTop);
+        rafId = null;
+        if (elRef.current) {
+          syncRange(elRef.current.scrollTop, containerHeightRef.current);
         }
       });
     };
@@ -58,8 +125,8 @@ export function useVirtualScroll({
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        if (entry.contentRect.height > 0) {
-          setContainerHeight(entry.contentRect.height);
+        if (entry.contentRect.height > 0 && Math.abs(entry.contentRect.height - containerHeightRef.current) > 4) {
+          syncRange(el.scrollTop, entry.contentRect.height);
         }
       }
     });
@@ -70,60 +137,49 @@ export function useVirtualScroll({
       el.removeEventListener('scroll', handleScroll);
       resizeObserver.disconnect();
     };
-  }, []);
+  }, [containerEl, syncRange]);
 
-  // Guard against scroll position pointing past totalHeight when count shrinks
+  // Recompute window when count or rowHeight changes and clamp scrollTop
   useEffect(() => {
-    if (containerRef.current) {
-      const maxScroll = Math.max(0, count * rowHeight - containerHeight);
-      if (containerRef.current.scrollTop > maxScroll) {
-        containerRef.current.scrollTop = maxScroll;
-        setScrollTop(maxScroll);
+    const maxScroll = Math.max(0, count * rowHeight - containerHeightRef.current);
+    let currentScroll = elRef.current ? elRef.current.scrollTop : scrollTopRef.current;
+    if (currentScroll > maxScroll) {
+      currentScroll = maxScroll;
+      if (elRef.current) {
+        elRef.current.scrollTop = maxScroll;
       }
     }
-  }, [count, rowHeight, containerHeight]);
+    syncRange(currentScroll, containerHeightRef.current);
+  }, [count, rowHeight, overscan, syncRange]);
 
   const totalHeight = count * rowHeight;
-
-  const { startIndex, endIndex } = useMemo(() => {
-    if (count <= 0) return { startIndex: 0, endIndex: 0 };
-
-    const effectiveScrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, totalHeight - containerHeight)));
-    const visibleCount = Math.ceil(containerHeight / rowHeight);
-
-    const rawStart = Math.floor(effectiveScrollTop / rowHeight) - overscan;
-    const start = Math.max(0, rawStart);
-
-    const rawEnd = Math.floor(effectiveScrollTop / rowHeight) + visibleCount + overscan;
-    const end = Math.min(count, Math.max(start, rawEnd));
-
-    return { startIndex: start, endIndex: end };
-  }, [count, rowHeight, overscan, scrollTop, containerHeight, totalHeight]);
-
+  const startIndex = Math.min(range.startIndex, count);
+  const endIndex = Math.min(range.endIndex, count);
   const topSpacerHeight = startIndex * rowHeight;
   const bottomSpacerHeight = Math.max(0, (count - endIndex) * rowHeight);
   const renderedCount = Math.max(0, endIndex - startIndex);
   const isVirtualActive = count > renderedCount;
 
   const scrollToTop = useCallback(() => {
-    if (containerRef.current) {
-      containerRef.current.scrollTop = 0;
-      setScrollTop(0);
+    if (elRef.current) {
+      elRef.current.scrollTop = 0;
     }
-  }, []);
+    syncRange(0, containerHeightRef.current);
+  }, [syncRange]);
 
   const scrollToIndex = useCallback((index: number) => {
-    if (containerRef.current) {
-      const targetScroll = Math.max(0, Math.min(index * rowHeight, totalHeight - containerHeight));
-      containerRef.current.scrollTop = targetScroll;
-      setScrollTop(targetScroll);
+    const maxScroll = Math.max(0, countRef.current * rowHeightRef.current - containerHeightRef.current);
+    const targetScroll = Math.max(0, Math.min(index * rowHeightRef.current, maxScroll));
+    if (elRef.current) {
+      elRef.current.scrollTop = targetScroll;
     }
-  }, [rowHeight, totalHeight, containerHeight]);
+    syncRange(targetScroll, containerHeightRef.current);
+  }, [syncRange]);
 
   return {
     containerRef,
-    scrollTop,
-    containerHeight,
+    scrollTop: range.isScrolledDown ? 201 : 0,
+    containerHeight: containerHeightRef.current,
     startIndex,
     endIndex,
     topSpacerHeight,
